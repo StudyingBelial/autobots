@@ -6,7 +6,9 @@ param(
 
     [switch]$WslInstallOnly,
 
-    [string]$DistroName = "Debian"
+    [string]$DistroName = "Debian",
+
+    [string]$WslDistro = ""
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +20,103 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Invoke-WslCommand {
+    param(
+        [string[]]$Arguments,
+        [switch]$UnicodeOutput
+    )
+
+    $prevEap = $ErrorActionPreference
+    $prevEncoding = [Console]::OutputEncoding
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($UnicodeOutput) {
+            [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
+        }
+        $raw = & wsl.exe @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+        $lines = @()
+        foreach ($item in @($raw)) {
+            if ($null -eq $item) { continue }
+            if ($item -is [System.Management.Automation.ErrorRecord]) {
+                $lines += [string]$item.Exception.Message
+            } else {
+                $lines += [string]$item
+            }
+        }
+        $text = (($lines -join "`n") -replace "\0", "").Trim()
+        return [PSCustomObject]@{
+            ExitCode = $exitCode
+            Output   = $text
+        }
+    } finally {
+        [Console]::OutputEncoding = $prevEncoding
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Test-WslNeedsUpdate {
+    param([string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $false
+    }
+    return ($Text -match "must be updated|wsl\.exe\s+--update|wsl\s+--update")
+}
+
+function Get-WslState {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        return [PSCustomObject]@{
+            Available   = $false
+            NeedsUpdate = $false
+            Distros     = @()
+            Message     = ""
+        }
+    }
+
+    $res = Invoke-WslCommand -Arguments @("-l", "-q") -UnicodeOutput
+    if ($res.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($res.Output) -or (Test-WslNeedsUpdate -Text $res.Output)) {
+        return [PSCustomObject]@{
+            Available   = $true
+            NeedsUpdate = (Test-WslNeedsUpdate -Text $res.Output)
+            Distros     = @()
+            Message     = $res.Output
+        }
+    }
+
+    $list = @()
+    foreach ($line in ($res.Output -split "\r?\n")) {
+        $clean = $line.Trim()
+        if ($clean -ne "") {
+            $list += $clean
+        }
+    }
+
+    return [PSCustomObject]@{
+        Available   = $true
+        NeedsUpdate = $false
+        Distros     = $list
+        Message     = ""
+    }
+}
+
+function Get-WslDistros {
+    return (Get-WslState).Distros
+}
+
+function Invoke-WslUpdate {
+    Write-Host ""
+    Write-Host "Updating Windows Subsystem for Linux..." -ForegroundColor Cyan
+    $updateRes = Invoke-WslCommand -Arguments @("--update") -UnicodeOutput
+    if ($updateRes.Output -ne "") {
+        Write-Host $updateRes.Output
+    }
+    if ($updateRes.Output -match "restart|reboot") {
+        return 3010
+    }
+    return $updateRes.ExitCode
+}
+
 function Invoke-WslInstall {
     param([string]$Distro)
 
@@ -27,24 +126,60 @@ function Invoke-WslInstall {
         return 1
     }
 
+    $updated = $false
+    $state = Get-WslState
+    if ($state.NeedsUpdate) {
+        $updateCode = Invoke-WslUpdate
+        $updated = $true
+        if ($updateCode -ne 0) {
+            return $updateCode
+        }
+        $afterUpdate = Get-WslDistros
+        foreach ($d in $afterUpdate) {
+            if ($d -ieq $Distro) {
+                return 0
+            }
+        }
+    }
+
     Write-Host ""
     Write-Host "Installing/enabling WSL and '$Distro'..." -ForegroundColor Cyan
     Write-Host "This may take a few minutes depending on your internet connection." -ForegroundColor Gray
 
-    $output = & wsl.exe --install -d $Distro --no-launch 2>&1
-    $exitCode = $LASTEXITCODE
-    $outputText = ($output | Out-String)
-    if ($outputText.Trim()) {
+    $installRes = Invoke-WslCommand -Arguments @("--install", "-d", $Distro, "--no-launch") -UnicodeOutput
+    $exitCode = $installRes.ExitCode
+    $outputText = $installRes.Output
+    if ($outputText -ne "") {
         Write-Host $outputText
+    }
+
+    if ($exitCode -ne 0 -and $exitCode -ne 3010 -and -not $updated -and (Test-WslNeedsUpdate -Text $outputText)) {
+        $updateCode = Invoke-WslUpdate
+        $updated = $true
+        if ($updateCode -ne 0) {
+            return $updateCode
+        }
+        $afterUpdate = Get-WslDistros
+        foreach ($d in $afterUpdate) {
+            if ($d -ieq $Distro) {
+                return 0
+            }
+        }
+        $installRes = Invoke-WslCommand -Arguments @("--install", "-d", $Distro, "--no-launch") -UnicodeOutput
+        $exitCode = $installRes.ExitCode
+        $outputText = $installRes.Output
+        if ($outputText -ne "") {
+            Write-Host $outputText
+        }
     }
 
     if ($exitCode -ne 0 -and $exitCode -ne 3010) {
         if ($outputText -match "no-launch|Unknown command|Unrecognized|Invalid command line") {
             Write-Host "Retrying WSL install without --no-launch..." -ForegroundColor Yellow
-            $output = & wsl.exe --install -d $Distro 2>&1
-            $exitCode = $LASTEXITCODE
-            $outputText = ($output | Out-String)
-            if ($outputText.Trim()) {
+            $installRes = Invoke-WslCommand -Arguments @("--install", "-d", $Distro) -UnicodeOutput
+            $exitCode = $installRes.ExitCode
+            $outputText = $installRes.Output
+            if ($outputText -ne "") {
                 Write-Host $outputText
             }
         }
@@ -60,6 +195,30 @@ function Invoke-WslInstall {
 if ($WslInstallOnly) {
     $code = Invoke-WslInstall -Distro $DistroName
     exit $code
+}
+
+if ([string]::IsNullOrWhiteSpace($WslDistro)) {
+    $wslBootstrap = Join-Path $PSScriptRoot "setup_wsl.ps1"
+    if (Test-Path -LiteralPath $wslBootstrap) {
+        $tmpDistroFile = [System.IO.Path]::GetTempFileName()
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wslBootstrap -TargetUserProfile $TargetUserProfile -OutputDistroFile $tmpDistroFile
+            $wslExit = $LASTEXITCODE
+            if ($wslExit -eq 3010 -or $wslExit -eq 2) {
+                exit 0
+            }
+            if ($wslExit -ne 0) {
+                exit $wslExit
+            }
+            $WslDistro = (Get-Content -LiteralPath $tmpDistroFile -Raw -Encoding UTF8).Trim()
+            if ([string]::IsNullOrWhiteSpace($WslDistro)) {
+                Write-Host "No WSL distro was selected. Setup aborted." -ForegroundColor Yellow
+                exit 1
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmpDistroFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Read-Default {
@@ -93,9 +252,14 @@ function ConvertTo-WslPath {
 
     $normalized = $WinPath -replace "\\", "/"
     if ($User -ne "") {
-        return (& wsl.exe -d $Distro -u $User -- wslpath -u $normalized | Out-String).Trim()
+        $res = Invoke-WslCommand -Arguments @("-d", $Distro, "-u", $User, "--", "wslpath", "-u", $normalized)
+    } else {
+        $res = Invoke-WslCommand -Arguments @("-d", $Distro, "--", "wslpath", "-u", $normalized)
     }
-    return (& wsl.exe -d $Distro -- wslpath -u $normalized | Out-String).Trim()
+    if ($res.ExitCode -ne 0) {
+        return ""
+    }
+    return $res.Output
 }
 
 function Get-ModelIdFromPath {
@@ -268,48 +432,19 @@ function Get-DefaultProfiles {
     }
 }
 
-function Get-WslDistros {
-    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-        return @()
-    }
-
-    $prevEncoding = [Console]::OutputEncoding
-    try {
-        [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
-        $raw = & wsl.exe -l -q 2>$null
-        if ($LASTEXITCODE -ne 0 -or -not $raw) {
-            return @()
-        }
-        $list = @()
-        foreach ($line in $raw) {
-            $clean = ($line -replace "\0", "").Trim()
-            if ($clean -ne "") {
-                $list += $clean
-            }
-        }
-        return $list
-    } finally {
-        [Console]::OutputEncoding = $prevEncoding
-    }
-}
-
 function Test-WslDistroReady {
     param([string]$Distro)
 
-    try {
-        & wsl.exe -d $Distro -u root -- true 2>$null
-        return ($LASTEXITCODE -eq 0)
-    } catch {
-        return $false
-    }
+    $res = Invoke-WslCommand -Arguments @("-d", $Distro, "-u", "root", "--", "true")
+    return ($res.ExitCode -eq 0)
 }
 
 function Get-DefaultDebianUser {
     param([string]$Distro)
 
-    $out = & wsl.exe -d $Distro -u root -- awk -F: '$3 >= 1000 && $1 != "nobody" {print $1; exit}' /etc/passwd 2>$null
-    if ($LASTEXITCODE -eq 0 -and $out) {
-        return ($out | Select-Object -First 1).Trim()
+    $res = Invoke-WslCommand -Arguments @("-d", $Distro, "-u", "root", "--", "awk", "-F:", '$3 >= 1000 && $1 != "nobody" {print $1; exit}', "/etc/passwd")
+    if ($res.ExitCode -eq 0 -and $res.Output -ne "") {
+        return ($res.Output -split "\r?\n" | Select-Object -First 1).Trim()
     }
     return ""
 }
@@ -319,7 +454,7 @@ function Ensure-DebianUser {
 
     $existing = Get-DefaultDebianUser -Distro $Distro
     if ($existing -ne "") {
-        Write-Host "Using existing Debian user: $existing" -ForegroundColor Green
+        Write-Host "Using existing '$Distro' user: $existing" -ForegroundColor Green
         return $existing
     }
 
@@ -333,23 +468,23 @@ function Ensure-DebianUser {
 
     $unixUser = ""
     while ($true) {
-        $unixUser = (Read-Default -Prompt "Enter a Debian Linux username" -Default $sanitized).ToLower()
+        $unixUser = (Read-Default -Prompt "Enter a Linux username for '$Distro'" -Default $sanitized).ToLower()
         if ($unixUser -match "^[a-z_][a-z0-9_-]*$" -and $unixUser -ne "root") {
             break
         }
         Write-Host "Invalid username. Use lowercase letters, numbers, '-' or '_', starting with a letter." -ForegroundColor Yellow
     }
 
-    Write-Host "Creating Debian user '$unixUser'..." -ForegroundColor Cyan
-    & wsl.exe -d $Distro -u root -- id $unixUser 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
+    Write-Host "Creating Linux user '$unixUser' in '$Distro'..." -ForegroundColor Cyan
+    $idRes = Invoke-WslCommand -Arguments @("-d", $Distro, "-u", "root", "--", "id", $unixUser)
+    if ($idRes.ExitCode -ne 0) {
         & wsl.exe -d $Distro -u root -- useradd -m -s /bin/bash -G sudo $unixUser
         if ($LASTEXITCODE -ne 0) {
-            throw "Failed to create Debian user '$unixUser'."
+            throw "Failed to create Linux user '$unixUser' in '$Distro'."
         }
     }
 
-    $setPwd = Read-Default -Prompt "Set a password for '$unixUser' now (needed for sudo inside Debian)? (y/N)" -Default "N"
+    $setPwd = Read-Default -Prompt "Set a password for '$unixUser' now (needed for sudo inside '$Distro')? (y/N)" -Default "N"
     if ($setPwd -match "^[Yy]") {
         & wsl.exe -d $Distro -u root -- passwd $unixUser
     }
@@ -382,8 +517,8 @@ function Ensure-DebianUser {
         Remove-Item -LiteralPath $tmpConfScript -Force -ErrorAction SilentlyContinue
     }
 
-    & wsl.exe --terminate $Distro | Out-Null
-    Write-Host "Default Debian user configured as '$unixUser'." -ForegroundColor Green
+    $null = Invoke-WslCommand -Arguments @("--terminate", $Distro) -UnicodeOutput
+    Write-Host "Default '$Distro' user configured as '$unixUser'." -ForegroundColor Green
     return $unixUser
 }
 
@@ -628,7 +763,11 @@ if ($null -ne $existing) {
 }
 
 if ($keepExisting) {
-    $wslDistro = Get-ConfigValue $existing "wsl_distro" "Debian"
+    if (-not [string]::IsNullOrWhiteSpace($WslDistro)) {
+        $wslDistro = $WslDistro.Trim()
+    } else {
+        $wslDistro = Get-ConfigValue $existing "wsl_distro" "Debian"
+    }
     $modelLoadBat = Strip-Quotes (Get-ConfigValue $existing "model_load_bat" "")
     $modelName = Get-ConfigValue $existing "model_name" ""
     if ($modelName -eq "" -and $modelLoadBat -ne "") {
@@ -678,7 +817,11 @@ if ($keepExisting) {
     Write-Host "Press Enter to accept the default value in [brackets]." -ForegroundColor Gray
     Write-Host ""
 
-    $wslDistro = Get-ConfigValue $existing "wsl_distro" "Debian"
+    if (-not [string]::IsNullOrWhiteSpace($WslDistro)) {
+        $wslDistro = $WslDistro.Trim()
+    } else {
+        $wslDistro = Get-ConfigValue $existing "wsl_distro" "Debian"
+    }
     $modelProvider = "local"
     $modelApi = "openai-completions"
     $modelApiKey = "local"
@@ -814,7 +957,8 @@ Show-ActiveAgents -TargetDir $agentsDir
 Write-Host ""
 Write-Host "=== WSL & $wslDistro SETUP ===" -ForegroundColor Cyan
 
-$distros = Get-WslDistros
+$wslState = Get-WslState
+$distros = $wslState.Distros
 $distroInstalled = $false
 foreach ($d in $distros) {
     if ($d -ieq $wslDistro) {
@@ -824,7 +968,11 @@ foreach ($d in $distros) {
 }
 
 if (-not $distroInstalled) {
-    Write-Host "'$wslDistro' is not installed on WSL yet." -ForegroundColor Yellow
+    if ($wslState.NeedsUpdate) {
+        Write-Host "WSL must be updated to the latest version before checking '$wslDistro'." -ForegroundColor Yellow
+    } else {
+        Write-Host "'$wslDistro' is not installed on WSL yet." -ForegroundColor Yellow
+    }
 
     if (Test-IsAdmin) {
         $installCode = Invoke-WslInstall -Distro $wslDistro
@@ -924,7 +1072,7 @@ $orchestratorPath = Join-Path $ConfigDir "orchestrator.sh"
 if (Test-Path -LiteralPath $orchestratorPath) {
     $wslOrchPath = ConvertTo-WslPath -Distro $wslDistro -User $debianUser -WinPath $orchestratorPath
     if (-not [string]::IsNullOrWhiteSpace($wslOrchPath)) {
-        & wsl.exe -d $wslDistro -u $debianUser -- chmod +x $wslOrchPath 2>$null | Out-Null
+        $null = Invoke-WslCommand -Arguments @("-d", $wslDistro, "-u", $debianUser, "--", "chmod", "+x", $wslOrchPath)
     }
 }
 
