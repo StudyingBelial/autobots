@@ -25,21 +25,87 @@ resolve_auto_host() {
     printf '%s\n' "$url"
 }
 
+has_linux_cmd() {
+    local cmd="$1"
+    local cmd_path
+    cmd_path="$(command -v "$cmd" 2>/dev/null || true)"
+    [[ -n "$cmd_path" && "$cmd_path" != /mnt/* ]]
+}
+
+node_meets_min_version() {
+    has_linux_cmd node || return 1
+    node -e 'const [maj,min,pat] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && (min > 19 || (min === 19 && pat >= 0))) ? 0 : 1)' >/dev/null 2>&1
+}
+
+install_node_and_npm() {
+    export DEBIAN_FRONTEND=noninteractive
+
+    if has_linux_cmd node && has_linux_cmd npm && node_meets_min_version; then
+        echo "Node.js $(node --version) and npm $(npm --version) are already installed."
+        return 0
+    fi
+
+    echo "Configuring NodeSource repository for latest LTS Node.js..."
+    curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+
+    if dpkg -s npm >/dev/null 2>&1; then
+        apt-get purge -y npm
+    fi
+
+    echo "Installing Node.js and npm..."
+    apt-get install -y --no-install-recommends nodejs
+
+    hash -r
+
+    if ! has_linux_cmd node || ! has_linux_cmd npm; then
+        echo "ERROR: Linux node or npm is missing after installation." >&2
+        return 1
+    fi
+
+    if ! node_meets_min_version; then
+        echo "ERROR: Installed Node.js ($(node --version)) is older than 22.19.0." >&2
+        return 1
+    fi
+
+    echo "Installed Node.js $(node --version) ($(command -v node))"
+    echo "Installed npm $(npm --version) ($(command -v npm))"
+}
+
 install_system_deps() {
     echo "Updating apt package index..."
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
 
-    echo "Installing required packages..."
+    echo "Upgrading installed system packages..."
+    apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+
+    echo "Installing required packages and build tools..."
     apt-get install -y --no-install-recommends \
+        apt-transport-https \
         ca-certificates \
         curl \
+        gnupg \
         jq \
         bubblewrap \
         git \
         iproute2 \
         dos2unix \
-        sudo
+        sudo \
+        build-essential \
+        python3 \
+        python3-venv \
+        python3-pip \
+        pkg-config \
+        xz-utils \
+        tar \
+        gzip \
+        bzip2 \
+        unzip \
+        coreutils \
+        procps \
+        libatomic1
+
+    install_node_and_npm
 
     echo "System dependencies installed successfully."
 }
@@ -59,7 +125,7 @@ ensure_local_bin_on_path() {
 install_pi() {
     ensure_local_bin_on_path
 
-    if command -v pi >/dev/null 2>&1; then
+    if has_linux_cmd pi; then
         echo "Pi is already installed: $(command -v pi)"
         pi --version || true
         return 0
@@ -70,7 +136,7 @@ install_pi() {
 
     ensure_local_bin_on_path
 
-    if ! command -v pi >/dev/null 2>&1; then
+    if ! has_linux_cmd pi; then
         echo "ERROR: Pi installer completed, but 'pi' was not found in PATH ($PATH)." >&2
         echo "Check installer output above or install manually with:" >&2
         echo "  npm install -g --ignore-scripts @earendil-works/pi-coding-agent" >&2
@@ -150,15 +216,15 @@ configure_pi_models() {
 verify_environment() {
     echo ""
     echo "=== ENVIRONMENT CHECK ==="
-    for tool in curl jq git bwrap pi; do
-        if command -v "$tool" >/dev/null 2>&1; then
+    for tool in curl jq git bwrap xz tar gcc g++ make python3 node npm pi; do
+        if has_linux_cmd "$tool"; then
             echo "  [OK] $tool -> $(command -v "$tool")"
         else
             echo "  [MISSING] $tool"
         fi
     done
 
-    if command -v bwrap >/dev/null 2>&1; then
+    if has_linux_cmd bwrap; then
         if bwrap --ro-bind / / --dev /dev --proc /proc -- true >/dev/null 2>&1; then
             echo "  [OK] bwrap sandbox test passed"
         else
