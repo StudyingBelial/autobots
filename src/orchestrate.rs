@@ -7,6 +7,7 @@ use crate::git::{self, strip_win_prefix};
 use crate::handoff::CompactHandoff;
 use crate::history::{self, make_job_id};
 use crate::job;
+use crate::telemetry::{self, Telemetry};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -978,6 +979,8 @@ pub struct JobState {
     pub tasks_total: usize,
     #[serde(default)]
     pub tasks_completed: usize,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overall_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1013,6 +1016,7 @@ impl JobState {
             current_attempt: None,
             tasks_total,
             tasks_completed: 0,
+            telemetry: Telemetry::default(),
             overall_status: None,
             exit_code: None,
             log_dir: strip_win_prefix(run_log_dir).to_string_lossy().to_string(),
@@ -1085,6 +1089,7 @@ fn state_from_summary(s: &history::RunSummary) -> JobState {
         current_attempt: None,
         tasks_total: s.tasks.len(),
         tasks_completed: s.tasks.len(),
+        telemetry: s.telemetry.clone(),
         overall_status: Some(s.overall_status.clone()),
         exit_code: Some(s.exit_code),
         log_dir: s.log_dir.clone(),
@@ -1240,6 +1245,15 @@ pub fn print_status_detail(s: &JobState) {
         );
     }
     println!("Progress:  {}/{} task(s)", s.tasks_completed, s.tasks_total);
+    if !s.telemetry.is_empty() {
+        println!(
+            "Telemetry: {} tok | {} tool(s) | {} turn(s) | {}",
+            telemetry::format_tokens_compact(s.telemetry.total_tokens),
+            s.telemetry.tool_calls,
+            s.telemetry.turns,
+            telemetry::format_duration_ms(s.telemetry.duration_ms)
+        );
+    }
     if let Some(ref t) = s.current_task {
         println!(
             "Current:   {} (attempt {})",

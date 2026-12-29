@@ -1,4 +1,5 @@
 use crate::git::strip_win_prefix;
+use crate::telemetry::{self, Telemetry};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -39,6 +40,10 @@ pub struct AttemptSummary {
     pub worker_status: String,
     pub security: String,
     pub test_result: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failure_reasons: Vec<String>,
     #[serde(default)]
@@ -52,6 +57,8 @@ pub struct TaskSummary {
     pub agent_name: String,
     #[serde(default)]
     pub model_name: String,
+    #[serde(default)]
+    pub prompt_version: String,
     pub process: String,
     pub process_ok: bool,
     pub worker_status: String,
@@ -64,6 +71,10 @@ pub struct TaskSummary {
     pub attempts: u32,
     #[serde(default)]
     pub retried: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempt_history: Vec<AttemptSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +103,8 @@ pub struct RunSummary {
     pub agent_name: String,
     pub model_name: String,
     #[serde(default)]
+    pub prompt_version: String,
+    #[serde(default)]
     pub project_dir: String,
     #[serde(default)]
     pub base_branch: String,
@@ -107,6 +120,10 @@ pub struct RunSummary {
     pub resumed_from_log_dir: Option<String>,
     #[serde(default)]
     pub total_retries: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     pub overall_status: String,
     #[serde(default)]
     pub exit_code: u8,
@@ -233,6 +250,7 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
                     name: cols[0].to_string(),
                     agent_name: agent_name.clone(),
                     model_name: model_name.clone(),
+                    prompt_version: String::new(),
                     process: cols[1].to_string(),
                     process_ok: proc_ok,
                     worker_status: cols[2].to_string(),
@@ -242,6 +260,8 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
                     base_ref: String::new(),
                     attempts: 1,
                     retried: false,
+                    duration_ms: 0,
+                    telemetry: Telemetry::default(),
                     attempt_history: Vec::new(),
                     stopped_reason: None,
                     merge_failed: false,
@@ -269,6 +289,7 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         timestamp,
         agent_name,
         model_name,
+        prompt_version: String::new(),
         project_dir,
         base_branch,
         job_branch,
@@ -277,6 +298,8 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         resumed_from_run: None,
         resumed_from_log_dir: None,
         total_retries: 0,
+        duration_ms: 0,
+        telemetry: Telemetry::default(),
         overall_status,
         exit_code,
         security,
@@ -367,12 +390,12 @@ pub fn print_runs(runs: &[RunSummary]) {
         return;
     }
     println!(
-        "{:<4} {:<19} {:<20} {:<5} {:<10} {:<13} {:<8} {}",
-        "#", "Date", "Job", "Run", "Agent", "Status", "Tasks", "Security"
+        "{:<4} {:<19} {:<20} {:<5} {:<10} {:<13} {:<8} {:<9} {:<9} {}",
+        "#", "Date", "Job", "Run", "Agent", "Status", "Tasks", "Duration", "Tokens", "Security"
     );
-    println!("{}", "-".repeat(92));
+    println!("{}", "-".repeat(112));
     for (idx, r) in runs.iter().enumerate() {
-        let passed = r.tasks.iter().filter(|t| t.process_ok).count();
+        let passed = r.tasks.iter().filter(|t| t.passed_cleanly()).count();
         let total = r.tasks.len();
         let tasks_col = format!("{passed}/{total}");
         let job_col = if r.job_name.len() > 20 {
@@ -380,8 +403,23 @@ pub fn print_runs(runs: &[RunSummary]) {
         } else {
             r.job_name.clone()
         };
+        let dur_ms = if r.duration_ms > 0 {
+            r.duration_ms
+        } else {
+            r.telemetry.duration_ms
+        };
+        let dur_col = if dur_ms > 0 {
+            telemetry::format_duration_ms(dur_ms)
+        } else {
+            "-".to_string()
+        };
+        let tok_col = if r.telemetry.total_tokens > 0 {
+            telemetry::format_tokens_compact(r.telemetry.total_tokens)
+        } else {
+            "-".to_string()
+        };
         println!(
-            "{:<4} {:<19} {:<20} {:<5} {:<10} {:<13} {:<8} {}",
+            "{:<4} {:<19} {:<20} {:<5} {:<10} {:<13} {:<8} {:<9} {:<9} {}",
             idx + 1,
             r.timestamp,
             job_col,
@@ -389,10 +427,12 @@ pub fn print_runs(runs: &[RunSummary]) {
             r.agent_name,
             r.overall_status,
             tasks_col,
+            dur_col,
+            tok_col,
             r.security
         );
     }
-    println!("\nUse `/history <number>` to inspect individual agent runs.");
+    println!("\nUse `/history <number>` to inspect individual runs, or `/eval` / `/compare` for metrics.");
 }
 
 pub fn print_run_detail(run: &RunSummary) {
@@ -400,11 +440,34 @@ pub fn print_run_detail(run: &RunSummary) {
     println!("Date:     {}", run.timestamp);
     println!("Agent:    {}", run.agent_name);
     println!("Model:    {}", run.model_name);
+    if !run.prompt_version.is_empty() {
+        println!("Prompt:   {}", run.prompt_version);
+    }
     if let Some(prev) = run.resumed_from_run {
         println!("Resumed:  from run-{prev}");
     }
     if run.total_retries > 0 {
         println!("Retries:  {}", run.total_retries);
+    }
+    let dur_ms = if run.duration_ms > 0 {
+        run.duration_ms
+    } else {
+        run.telemetry.duration_ms
+    };
+    if dur_ms > 0 {
+        println!("Duration: {}", telemetry::format_duration_ms(dur_ms));
+    }
+    if !run.telemetry.is_empty() {
+        println!(
+            "Telemetry: tokens={} (in={} out={} cache_r={} cache_w={}) tools={} turns={}",
+            run.telemetry.total_tokens,
+            run.telemetry.input_tokens,
+            run.telemetry.output_tokens,
+            run.telemetry.cache_read_tokens,
+            run.telemetry.cache_write_tokens,
+            run.telemetry.tool_calls,
+            run.telemetry.turns
+        );
     }
     println!("Status:   {}", run.overall_status);
     println!("Security: {}", run.security);
@@ -415,10 +478,10 @@ pub fn print_run_detail(run: &RunSummary) {
         return;
     }
     println!(
-        "\n{:<20} {:<10} {:<5} {:<16} {:<10} {:<10} {:<16} {}",
-        "Task", "Agent", "Tries", "Process", "Worker", "Security", "Test", "Branch"
+        "\n{:<18} {:<9} {:<5} {:<9} {:<7} {:<6} {:<15} {:<9} {:<9} {}",
+        "Task", "Agent", "Tries", "Tokens", "Tools", "Turns", "Process", "Worker", "Security", "Test"
     );
-    println!("{}", "-".repeat(108));
+    println!("{}", "-".repeat(118));
     for t in &run.tasks {
         let tries = if t.reused {
             "reuse".to_string()
@@ -430,9 +493,24 @@ pub fn print_run_detail(run: &RunSummary) {
         } else {
             t.agent_name.as_str()
         };
+        let tok_col = if t.telemetry.total_tokens > 0 {
+            telemetry::format_tokens_compact(t.telemetry.total_tokens)
+        } else {
+            "-".to_string()
+        };
+        let tools_col = if t.telemetry.tool_calls > 0 {
+            t.telemetry.tool_calls.to_string()
+        } else {
+            "-".to_string()
+        };
+        let turns_col = if t.telemetry.turns > 0 {
+            t.telemetry.turns.to_string()
+        } else {
+            "-".to_string()
+        };
         println!(
-            "{:<20} {:<10} {:<5} {:<16} {:<10} {:<10} {:<16} {}",
-            t.name, agent_col, tries, t.process, t.worker_status, t.security, t.test_result, t.branch
+            "{:<18} {:<9} {:<5} {:<9} {:<7} {:<6} {:<15} {:<9} {:<9} {}",
+            t.name, agent_col, tries, tok_col, tools_col, turns_col, t.process, t.worker_status, t.security, t.test_result
         );
     }
 }
@@ -496,6 +574,12 @@ mod tests {
         assert_eq!(parsed.tasks[0].attempts, 1);
         assert!(!parsed.tasks[0].retried);
         assert!(!parsed.tasks[0].reused);
+        assert_eq!(parsed.prompt_version, "");
+        assert_eq!(parsed.duration_ms, 0);
+        assert!(parsed.telemetry.is_empty());
+        assert_eq!(parsed.tasks[0].prompt_version, "");
+        assert_eq!(parsed.tasks[0].duration_ms, 0);
+        assert!(parsed.tasks[0].telemetry.is_empty());
         assert!(parsed.tasks[0].passed_cleanly());
     }
 
@@ -505,6 +589,7 @@ mod tests {
             name: "t".to_string(),
             agent_name: "cinis".to_string(),
             model_name: "m".to_string(),
+            prompt_version: "fnv1a:0123456789ab".to_string(),
             process: "exit 0 (2s)".to_string(),
             process_ok: true,
             worker_status: "PASS".to_string(),
@@ -514,6 +599,8 @@ mod tests {
             base_ref: "job/demo".to_string(),
             attempts: 2,
             retried: true,
+            duration_ms: 2000,
+            telemetry: Telemetry::default(),
             attempt_history: Vec::new(),
             stopped_reason: None,
             merge_failed: false,

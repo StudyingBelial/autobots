@@ -1,5 +1,6 @@
 use crate::agents;
 use crate::config::{load_config, parse_stop_conditions, resolve_config_path, DependencyMode};
+use crate::eval;
 use crate::git::strip_win_prefix;
 use crate::history;
 use crate::job;
@@ -145,6 +146,44 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "limit": { "type": "integer", "minimum": 1, "default": 20 }
+                }
+            }
+        },
+        {
+            "name": "automationjob_eval",
+            "description": "Compute pass-rate, retry, security, token, tool-call, turn, and duration metrics grouped by agent, model, and prompt version.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "model": { "type": "string" },
+                    "prompt_version": { "type": "string" },
+                    "since": { "type": "string", "description": "YYYY-MM-DD lower bound on run timestamp." },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "group_by": { "type": "string", "enum": ["agent", "model", "agent-model", "all"], "default": "all" },
+                    "include_reused": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "automationjob_compare",
+            "description": "Compare two runs (by job_id, job:run, #index, or summary.json path) or two agent/model/prompt cohorts with metric deltas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "a": { "type": "string" },
+                    "b": { "type": "string" },
+                    "agent_a": { "type": "string" },
+                    "agent_b": { "type": "string" },
+                    "model_a": { "type": "string" },
+                    "model_b": { "type": "string" },
+                    "prompt_a": { "type": "string" },
+                    "prompt_b": { "type": "string" },
+                    "job": { "type": "string" },
+                    "since": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "include_reused": { "type": "boolean", "default": false }
                 }
             }
         }
@@ -348,6 +387,76 @@ fn call_tool(
             runs.truncate(limit);
             Ok(json!({ "runs": runs }))
         }
+        "automationjob_eval" => {
+            let group_by = eval::GroupBy::parse(opt_str(args, "group_by").unwrap_or("all"))?;
+            let filter = eval::EvalFilter {
+                job: opt_str(args, "job").map(str::to_string),
+                agent: opt_str(args, "agent").map(str::to_string),
+                model: opt_str(args, "model").map(str::to_string),
+                prompt_version: opt_str(args, "prompt_version").map(str::to_string),
+                since: opt_str(args, "since").map(str::to_string),
+                limit: opt_u32(args, "limit").map(|v| v as usize),
+                include_reused: opt_bool(args, "include_reused").unwrap_or(false),
+                group_by,
+            };
+            let runs = history::collect_runs(Path::new(&cfg.logs_dir));
+            let report = eval::compute_eval_report(&runs, &filter);
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        "automationjob_compare" => {
+            let runs = history::collect_runs(Path::new(&cfg.logs_dir));
+            let include_reused = opt_bool(args, "include_reused").unwrap_or(false);
+            let job = opt_str(args, "job").map(str::to_string);
+            let since = opt_str(args, "since").map(str::to_string);
+            let limit = opt_u32(args, "limit").map(|v| v as usize);
+            let agent_a = opt_str(args, "agent_a").map(str::to_string);
+            let agent_b = opt_str(args, "agent_b").map(str::to_string);
+            let model_a = opt_str(args, "model_a").map(str::to_string);
+            let model_b = opt_str(args, "model_b").map(str::to_string);
+            let prompt_a = opt_str(args, "prompt_a").map(str::to_string);
+            let prompt_b = opt_str(args, "prompt_b").map(str::to_string);
+            let has_cohort = agent_a.is_some()
+                || agent_b.is_some()
+                || model_a.is_some()
+                || model_b.is_some()
+                || prompt_a.is_some()
+                || prompt_b.is_some();
+
+            let report = if has_cohort {
+                let fa = eval::EvalFilter {
+                    job: job.clone(),
+                    agent: agent_a,
+                    model: model_a,
+                    prompt_version: prompt_a,
+                    since: since.clone(),
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::All,
+                };
+                let fb = eval::EvalFilter {
+                    job,
+                    agent: agent_b,
+                    model: model_b,
+                    prompt_version: prompt_b,
+                    since,
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::All,
+                };
+                eval::compare_cohorts(&runs, "A", &fa, "B", &fb)
+            } else {
+                let sa = opt_str(args, "a")
+                    .ok_or_else(|| "Provide 'a' and 'b' or cohort filter args.".to_string())?;
+                let sb = opt_str(args, "b")
+                    .ok_or_else(|| "Provide both 'a' and 'b'.".to_string())?;
+                let ra = eval::resolve_run_selector(&runs, sa)
+                    .ok_or_else(|| format!("Run selector '{sa}' not found."))?;
+                let rb = eval::resolve_run_selector(&runs, sb)
+                    .ok_or_else(|| format!("Run selector '{sb}' not found."))?;
+                eval::compare_runs(&ra, &rb, include_reused)
+            };
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
         other => Err(format!("Unknown MCP tool '{other}'.")),
     }
 }
@@ -494,6 +603,8 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "automationjob_get_handoff"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_validate_job"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_init_job"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_eval"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_compare"));
 
         let unknown = handle_jsonrpc_message(
             None,

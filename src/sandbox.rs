@@ -1,10 +1,11 @@
 use crate::deps::PiInvocation;
 use crate::git::strip_win_prefix;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -68,6 +69,7 @@ pub struct RunResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration_secs: u64,
+    pub duration_ms: u64,
     pub stdout: String,
     pub stderr: String,
 }
@@ -78,11 +80,70 @@ impl RunResult {
     }
 }
 
+/// Optional live console streaming configuration.
+/// Log files are always written and flushed chunk-by-chunk regardless of this setting.
+pub type LineCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn stream_pipe<R: Read>(
+    pipe: Option<R>,
+    log_path: Option<std::path::PathBuf>,
+    on_line: Option<LineCallback>,
+) -> Vec<u8> {
+    let mut all_bytes = Vec::new();
+    let mut file = log_path.and_then(|p| {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        File::create(&p).ok()
+    });
+
+    if let Some(mut r) = pipe {
+        let mut chunk = [0u8; 4096];
+        let mut line_buf: Vec<u8> = Vec::new();
+        loop {
+            match r.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let slice = &chunk[..n];
+                    if let Some(ref mut f) = file {
+                        let _ = f.write_all(slice);
+                        let _ = f.flush();
+                    }
+                    if let Some(ref cb) = on_line {
+                        for &b in slice {
+                            if b == b'\n' {
+                                let line = String::from_utf8_lossy(&line_buf);
+                                cb(line.trim_end_matches('\r'));
+                                line_buf.clear();
+                            } else {
+                                line_buf.push(b);
+                            }
+                        }
+                    }
+                    all_bytes.extend_from_slice(slice);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if let Some(ref cb) = on_line {
+            if !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf);
+                cb(line.trim_end_matches('\r'));
+            }
+        }
+    }
+
+    all_bytes
+}
+
 fn spawn_and_capture(
     mut cmd: Command,
     timeout: Duration,
     stdout_path: Option<&Path>,
     stderr_path: Option<&Path>,
+    on_stdout_line: Option<LineCallback>,
+    on_stderr_line: Option<LineCallback>,
 ) -> Result<RunResult, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -97,21 +158,11 @@ fn spawn_and_capture(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let out_log = stdout_path.map(Path::to_path_buf);
+    let err_log = stderr_path.map(Path::to_path_buf);
 
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let out_handle = thread::spawn(move || stream_pipe(stdout_pipe, out_log, on_stdout_line));
+    let err_handle = thread::spawn(move || stream_pipe(stderr_pipe, err_log, on_stderr_line));
 
     let mut timed_out = false;
     let status = loop {
@@ -137,26 +188,35 @@ fn spawn_and_capture(
     let stderr_bytes = err_handle.join().unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-
-    if let Some(p) = stdout_path {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = File::create(p).and_then(|mut f| std::io::Write::write_all(&mut f, &stdout_bytes));
-    }
-    if let Some(p) = stderr_path {
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = File::create(p).and_then(|mut f| std::io::Write::write_all(&mut f, &stderr_bytes));
-    }
+    let elapsed = start.elapsed();
 
     Ok(RunResult {
         exit_code: status.and_then(|s| s.code()),
         timed_out,
-        duration_secs: start.elapsed().as_secs(),
+        duration_secs: elapsed.as_secs(),
+        duration_ms: elapsed.as_millis() as u64,
         stdout,
         stderr,
+    })
+}
+
+fn make_console_line_printer(prefix: &'static str, use_stderr: bool) -> LineCallback {
+    let lock = Arc::new(Mutex::new(()));
+    Arc::new(move |line: &str| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _guard = lock.lock().ok();
+        if use_stderr {
+            let mut err = io::stderr();
+            let _ = writeln!(err, "{prefix}{trimmed}");
+            let _ = err.flush();
+        } else {
+            let mut out = io::stdout();
+            let _ = writeln!(out, "{prefix}{trimmed}");
+            let _ = out.flush();
+        }
     })
 }
 
@@ -166,11 +226,14 @@ pub fn run_powershell_cmd(
     timeout: Duration,
     stdout_path: &Path,
     stderr_path: &Path,
+    stream_to_console: bool,
 ) -> Result<RunResult, String> {
     let mut cmd = Command::new("powershell.exe");
     cmd.current_dir(cwd)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command_str]);
-    spawn_and_capture(cmd, timeout, Some(stdout_path), Some(stderr_path))
+    let on_out = stream_to_console.then(|| make_console_line_printer("  | ", false));
+    let on_err = stream_to_console.then(|| make_console_line_printer("  ! ", true));
+    spawn_and_capture(cmd, timeout, Some(stdout_path), Some(stderr_path), on_out, on_err)
 }
 
 pub fn has_session_files(session_dir: &Path) -> bool {
@@ -277,6 +340,8 @@ pub fn run_pi_task(
     feedback_path: Option<&Path>,
     continue_session: bool,
     timeout: Duration,
+    on_stdout_line: Option<LineCallback>,
+    stream_stderr_to_console: bool,
 ) -> Result<RunResult, String> {
     let cmd = build_pi_command(
         invocation,
@@ -293,7 +358,15 @@ pub fn run_pi_task(
         feedback_path,
         continue_session,
     );
-    spawn_and_capture(cmd, timeout, Some(events_path), Some(stderr_path))
+    let on_err = stream_stderr_to_console.then(|| make_console_line_printer("  [stderr] ", true));
+    spawn_and_capture(
+        cmd,
+        timeout,
+        Some(events_path),
+        Some(stderr_path),
+        on_stdout_line,
+        on_err,
+    )
 }
 
 #[cfg(test)]
@@ -357,6 +430,32 @@ mod tests {
 
         fs::write(dir.join("s1.jsonl"), "{\"type\":\"session\"}\n").unwrap();
         assert!(has_session_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_pipe_flushes_file_and_emits_lines() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("automationjob-stream-{nanos}"));
+        let log_path = dir.join("out.log");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let cb: LineCallback = Arc::new(move |line: &str| {
+            seen_cb.lock().unwrap().push(line.to_string());
+        });
+
+        let data = b"alpha\r\nbeta\ngamma".to_vec();
+        let bytes = stream_pipe(Some(std::io::Cursor::new(data.clone())), Some(log_path.clone()), Some(cb));
+        assert_eq!(bytes, data);
+        assert_eq!(fs::read(&log_path).unwrap(), data);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

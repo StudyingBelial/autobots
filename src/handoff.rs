@@ -6,6 +6,7 @@ use crate::history::{
     RunSummary, TaskSummary,
 };
 use crate::sandbox::RunResult;
+use crate::telemetry::{self, Telemetry};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -25,6 +26,7 @@ pub struct TaskRecord {
     pub name: String,
     pub agent_name: String,
     pub model_name: String,
+    pub prompt_version: String,
     pub branch: String,
     pub base_ref: String,
     pub worktree: PathBuf,
@@ -38,6 +40,8 @@ pub struct TaskRecord {
     pub skipped: bool,
     pub reused: bool,
     pub reused_from_run: Option<u32>,
+    pub duration_ms: u64,
+    pub telemetry: Telemetry,
     pub run_result: RunResult,
     pub audit: TaskAudit,
     pub test_result: Option<RunResult>,
@@ -52,6 +56,7 @@ pub struct HandoffReport {
     pub run_number: u32,
     pub agent_name: String,
     pub model_name: String,
+    pub prompt_version: String,
     pub model_base_url: String,
     pub model_status: String,
     pub project_dir: PathBuf,
@@ -61,6 +66,7 @@ pub struct HandoffReport {
     pub dependency_mode: DependencyMode,
     pub resumed_from_run: Option<u32>,
     pub resumed_from_log_dir: Option<String>,
+    pub duration_ms: u64,
     pub run_log_dir: PathBuf,
     pub setup_stage: Option<StageRecord>,
     pub tasks: Vec<TaskRecord>,
@@ -98,6 +104,8 @@ pub struct CompactTaskSummary {
     pub agent: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub prompt_version: String,
     pub passed: bool,
     pub process: String,
     pub worker_status: String,
@@ -105,6 +113,10 @@ pub struct CompactTaskSummary {
     pub test_result: String,
     pub branch: String,
     pub attempts: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     pub reused: bool,
     pub skipped: bool,
     pub merge_failed: bool,
@@ -127,6 +139,10 @@ pub struct CompactHandoff {
     pub base_branch: String,
     pub job_branch: String,
     pub total_retries: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub telemetry: Telemetry,
     pub setup_failed: bool,
     pub counts: CompactCounts,
     pub changed_files: Vec<String>,
@@ -279,6 +295,7 @@ fn build_compact_handoff(
             name: ts.name.clone(),
             agent: ts.agent_name.clone(),
             model: ts.model_name.clone(),
+            prompt_version: ts.prompt_version.clone(),
             passed: is_passed,
             process: ts.process.clone(),
             worker_status: ts.worker_status.clone(),
@@ -286,6 +303,8 @@ fn build_compact_handoff(
             test_result: ts.test_result.clone(),
             branch: ts.branch.clone(),
             attempts: ts.attempts,
+            duration_ms: ts.duration_ms,
+            telemetry: ts.telemetry.clone(),
             reused: ts.reused,
             skipped: ts.skipped,
             merge_failed: ts.merge_failed,
@@ -308,6 +327,8 @@ fn build_compact_handoff(
         base_branch: summary.base_branch.clone(),
         job_branch: summary.job_branch.clone(),
         total_retries: summary.total_retries,
+        duration_ms: summary.duration_ms,
+        telemetry: summary.telemetry.clone(),
         setup_failed: summary.setup_failed,
         counts: CompactCounts {
             total: compact_tasks.len(),
@@ -409,6 +430,20 @@ pub fn write_handoff(
         .filter(|t| !t.skipped && !t.reused)
         .map(|t| t.attempts.saturating_sub(1))
         .sum();
+    let mut run_telemetry = Telemetry::default();
+    for t in &report.tasks {
+        if !t.skipped && !t.reused {
+            run_telemetry.merge_from(&t.telemetry);
+        }
+    }
+    let effective_run_duration_ms = if report.duration_ms > 0 {
+        report.duration_ms
+    } else {
+        run_telemetry.duration_ms
+    };
+    run_telemetry.duration_ms = effective_run_duration_ms;
+    run_telemetry.duration_secs = effective_run_duration_ms / 1000;
+    run_telemetry.ensure_totals();
 
     let mut md = String::new();
     md.push_str(&format!("# Handoff: {} (run-{})\n\n", report.job_name, report.run_number));
@@ -420,6 +455,9 @@ pub fn write_handoff(
     }
     md.push_str(&format!("- Agent: {}\n", report.agent_name));
     md.push_str(&format!("- Model: {}\n", report.model_name));
+    if !report.prompt_version.is_empty() {
+        md.push_str(&format!("- Prompt version: {}\n", report.prompt_version));
+    }
     md.push_str(&format!("- Model endpoint: {}\n", report.model_base_url));
     md.push_str(&format!("- Model status: {}\n", report.model_status));
     md.push_str(&format!(
@@ -439,6 +477,24 @@ pub fn write_handoff(
     md.push_str(&format!("- Dependency mode: {:?}\n", report.dependency_mode));
     md.push_str(&format!("- Overall security: {overall_security} ({unsecure_count} unsecure task(s))\n"));
     md.push_str(&format!("- Total retries: {total_retries}\n"));
+    if effective_run_duration_ms > 0 {
+        md.push_str(&format!(
+            "- Duration: {}\n",
+            telemetry::format_duration_ms(effective_run_duration_ms)
+        ));
+    }
+    if !run_telemetry.is_empty() {
+        md.push_str(&format!(
+            "- Telemetry: {} total tok ({} in / {} out / {} cache_r / {} cache_w), {} tool call(s), {} turn(s)\n",
+            run_telemetry.total_tokens,
+            run_telemetry.input_tokens,
+            run_telemetry.output_tokens,
+            run_telemetry.cache_read_tokens,
+            run_telemetry.cache_write_tokens,
+            run_telemetry.tool_calls,
+            run_telemetry.turns
+        ));
+    }
     md.push_str(&format!("- Task failures: {task_failures}\n"));
     md.push_str(&format!("- Test failures: {test_failures}\n"));
     md.push_str(&format!("- Merge failures: {merge_failures}\n"));
@@ -506,6 +562,25 @@ pub fn write_handoff(
         md.push_str(&format!("- Agent: `{}`\n", task.agent_name));
         if !task.model_name.is_empty() {
             md.push_str(&format!("- Model: `{}`\n", task.model_name));
+        }
+        if !task.prompt_version.is_empty() {
+            md.push_str(&format!("- Prompt version: `{}`\n", task.prompt_version));
+        }
+        if task.duration_ms > 0 {
+            md.push_str(&format!(
+                "- Duration: {}\n",
+                telemetry::format_duration_ms(task.duration_ms)
+            ));
+        }
+        if !task.telemetry.is_empty() {
+            md.push_str(&format!(
+                "- Telemetry: {} total tok ({} in / {} out), {} tool call(s), {} turn(s)\n",
+                task.telemetry.total_tokens,
+                task.telemetry.input_tokens,
+                task.telemetry.output_tokens,
+                task.telemetry.tool_calls,
+                task.telemetry.turns
+            ));
         }
         if !task.base_ref.is_empty() {
             md.push_str(&format!("- Base ref: `{}`\n", task.base_ref));
@@ -647,6 +722,7 @@ pub fn write_handoff(
             name: t.name.clone(),
             agent_name: t.agent_name.clone(),
             model_name: t.model_name.clone(),
+            prompt_version: t.prompt_version.clone(),
             process: task_process_label(t),
             process_ok: t.reused || (!t.skipped && t.run_result.success()),
             worker_status: t.audit.worker_status.clone(),
@@ -660,6 +736,8 @@ pub fn write_handoff(
             base_ref: t.base_ref.clone(),
             attempts: t.attempts,
             retried: t.attempts > 1,
+            duration_ms: t.duration_ms,
+            telemetry: t.telemetry.clone(),
             attempt_history: t.attempt_history.clone(),
             stopped_reason: t.stopped_reason.clone(),
             merge_failed: t.merge_failed,
@@ -693,6 +771,7 @@ pub fn write_handoff(
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         agent_name: report.agent_name.clone(),
         model_name: report.model_name.clone(),
+        prompt_version: report.prompt_version.clone(),
         project_dir: strip_win_prefix(&report.project_dir).to_string_lossy().to_string(),
         base_branch: report.base_branch.clone(),
         job_branch: report.job_branch.clone(),
@@ -701,6 +780,8 @@ pub fn write_handoff(
         resumed_from_run: report.resumed_from_run,
         resumed_from_log_dir: report.resumed_from_log_dir.clone(),
         total_retries,
+        duration_ms: effective_run_duration_ms,
+        telemetry: run_telemetry,
         overall_status,
         exit_code,
         security: overall_security.to_string(),
@@ -770,6 +851,7 @@ mod tests {
             run_number: 1,
             agent_name: "cinis".to_string(),
             model_name: "m".to_string(),
+            prompt_version: "fnv1a:000000000001".to_string(),
             model_base_url: "http://127.0.0.1:8080/v1".to_string(),
             model_status: "skipped".to_string(),
             project_dir: base.clone(),
@@ -779,6 +861,7 @@ mod tests {
             dependency_mode: DependencyMode::Separate,
             resumed_from_run: None,
             resumed_from_log_dir: None,
+            duration_ms: 0,
             run_log_dir: run_log_dir.clone(),
             setup_stage: None,
             tasks: Vec::new(),
@@ -804,6 +887,7 @@ mod tests {
             name: "plan".to_string(),
             agent_name: "argus".to_string(),
             model_name: "m-review".to_string(),
+            prompt_version: "fnv1a:aaaaaaaaaaaa".to_string(),
             branch: "task/demo/plan".to_string(),
             base_ref: "job/demo".to_string(),
             worktree: PathBuf::new(),
@@ -817,10 +901,18 @@ mod tests {
             skipped: false,
             reused: true,
             reused_from_run: Some(1),
+            duration_ms: 3000,
+            telemetry: Telemetry {
+                total_tokens: 999,
+                duration_ms: 3000,
+                duration_secs: 3,
+                ..Telemetry::default()
+            },
             run_result: RunResult {
                 exit_code: None,
                 timed_out: false,
                 duration_secs: 0,
+                duration_ms: 0,
                 stdout: String::new(),
                 stderr: String::new(),
             },
@@ -844,6 +936,7 @@ mod tests {
             name: "impl".to_string(),
             agent_name: "cinis".to_string(),
             model_name: "m-code".to_string(),
+            prompt_version: "fnv1a:bbbbbbbbbbbb".to_string(),
             branch: "task/demo/impl-run-2".to_string(),
             base_ref: "job/demo".to_string(),
             worktree: base.join("wt"),
@@ -858,6 +951,17 @@ mod tests {
                     worker_status: "PASS".to_string(),
                     security: "SECURE".to_string(),
                     test_result: "exit 101 (2s)".to_string(),
+                    duration_ms: 5000,
+                    telemetry: Telemetry {
+                        input_tokens: 500,
+                        output_tokens: 100,
+                        total_tokens: 600,
+                        tool_calls: 2,
+                        turns: 1,
+                        duration_ms: 5000,
+                        duration_secs: 5,
+                        ..Telemetry::default()
+                    },
                     failure_reasons: vec!["test_cmd failed (exit 101)".to_string()],
                     resumed_session: false,
                 },
@@ -868,6 +972,17 @@ mod tests {
                     worker_status: "PASS".to_string(),
                     security: "SECURE".to_string(),
                     test_result: "exit 0 (2s)".to_string(),
+                    duration_ms: 4000,
+                    telemetry: Telemetry {
+                        input_tokens: 400,
+                        output_tokens: 150,
+                        total_tokens: 550,
+                        tool_calls: 1,
+                        turns: 1,
+                        duration_ms: 4000,
+                        duration_secs: 4,
+                        ..Telemetry::default()
+                    },
                     failure_reasons: Vec::new(),
                     resumed_session: true,
                 },
@@ -878,10 +993,22 @@ mod tests {
             skipped: false,
             reused: false,
             reused_from_run: None,
+            duration_ms: 9000,
+            telemetry: Telemetry {
+                input_tokens: 900,
+                output_tokens: 250,
+                total_tokens: 1150,
+                tool_calls: 3,
+                turns: 2,
+                duration_ms: 9000,
+                duration_secs: 9,
+                ..Telemetry::default()
+            },
             run_result: RunResult {
                 exit_code: Some(0),
                 timed_out: false,
                 duration_secs: 4,
+                duration_ms: 4000,
                 stdout: String::new(),
                 stderr: String::new(),
             },
@@ -899,6 +1026,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 duration_secs: 2,
+                duration_ms: 2000,
                 stdout: "ok".to_string(),
                 stderr: String::new(),
             }),
@@ -913,6 +1041,7 @@ mod tests {
             run_number: 2,
             agent_name: "cinis".to_string(),
             model_name: "m-code".to_string(),
+            prompt_version: "fnv1a:bbbbbbbbbbbb".to_string(),
             model_base_url: "http://127.0.0.1:8080/v1".to_string(),
             model_status: "skipped".to_string(),
             project_dir: base.join("proj"),
@@ -922,6 +1051,7 @@ mod tests {
             dependency_mode: DependencyMode::DependentAutoMerge,
             resumed_from_run: Some(1),
             resumed_from_log_dir: Some(base.join("run-1").to_string_lossy().to_string()),
+            duration_ms: 11200,
             run_log_dir: run_log_dir.clone(),
             setup_stage: None,
             tasks: vec![reused_task, retried_task],
@@ -932,6 +1062,10 @@ mod tests {
         assert_eq!(summary.exit_code, 0);
         assert_eq!(summary.total_retries, 1);
         assert_eq!(summary.resumed_from_run, Some(1));
+        assert_eq!(summary.duration_ms, 11200);
+        assert_eq!(summary.telemetry.total_tokens, 1150);
+        assert_eq!(summary.telemetry.tool_calls, 3);
+        assert_eq!(summary.telemetry.turns, 2);
         assert!(summary.tasks[0].reused);
         assert_eq!(summary.tasks[0].agent_name, "argus");
         assert_eq!(summary.tasks[1].attempts, 2);
@@ -944,6 +1078,7 @@ mod tests {
         assert!(md.contains("reused (run-1)"));
         assert!(md.contains("### Attempt History"));
         assert!(md.contains("continued"));
+        assert!(md.contains("1150 total tok"));
 
         assert_eq!(summary.job_id, "demo__run-2");
         let compact_path = Path::new(&summary.compact_handoff_path);

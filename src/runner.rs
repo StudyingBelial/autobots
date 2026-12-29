@@ -10,13 +10,15 @@ use crate::handoff::{self, fmt_exit_pub, HandoffReport, StageRecord, TaskRecord}
 use crate::history::{self, AttemptSummary, RunSummary, TaskSummary};
 use crate::job;
 use crate::orchestrate::{self, CallbackConfig, JobState};
-use crate::sandbox::{self, RunResult};
+use crate::sandbox::{self, LineCallback, RunResult};
+use crate::telemetry::{self, Telemetry};
 use chrono::Local;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -535,6 +537,7 @@ fn empty_run_result() -> RunResult {
         exit_code: None,
         timed_out: false,
         duration_secs: 0,
+        duration_ms: 0,
         stdout: String::new(),
         stderr: String::new(),
     }
@@ -1508,6 +1511,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     let default_task_timeout =
         Duration::from_secs(loaded.task_timeout_secs.unwrap_or(cfg.task_timeout_secs));
 
+    let job_start = Instant::now();
+    let default_prompt_version =
+        telemetry::compute_prompt_version(&ctx.default_agent.dir, &ctx.default_agent.skill_paths);
+
     let mut job_state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
     job_state.state = "running".to_string();
     job_state.pid = Some(std::process::id());
@@ -1529,6 +1536,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             default_task_timeout,
             &s_dir.join("stdout.log"),
             &s_dir.join("stderr.log"),
+            !quiet,
         )?;
         setup_failed = !res.success();
         log_line!(
@@ -1556,6 +1564,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 .task_agents
                 .get(&task.name)
                 .unwrap_or(&ctx.default_agent);
+            let task_prompt_version =
+                telemetry::compute_prompt_version(&task_agent.dir, &task_agent.skill_paths);
             let profile = agents::resolve_profile(cfg, task_agent);
             let (task_provider, task_model) = resolve_provider_and_model(
                 &cfg.model_provider,
@@ -1614,6 +1624,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             } else {
                                 pt.model_name.clone()
                             },
+                            prompt_version: if pt.prompt_version.is_empty() {
+                                task_prompt_version.clone()
+                            } else {
+                                pt.prompt_version.clone()
+                            },
                             branch: pt.branch.clone(),
                             base_ref: pt.base_ref.clone(),
                             worktree: PathBuf::new(),
@@ -1627,6 +1642,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             skipped: false,
                             reused: true,
                             reused_from_run: Some(prev_run_num),
+                            duration_ms: pt.duration_ms,
+                            telemetry: pt.telemetry.clone(),
                             run_result: empty_run_result(),
                             audit: empty_audit(&pt.worker_status),
                             test_result: None,
@@ -1676,6 +1693,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             name: task.name.clone(),
                             agent_name: task_agent.name.clone(),
                             model_name: task_model.clone(),
+                            prompt_version: task_prompt_version.clone(),
                             branch: String::new(),
                             base_ref: String::new(),
                             worktree: PathBuf::new(),
@@ -1689,6 +1707,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             skipped: true,
                             reused: false,
                             reused_from_run: None,
+                            duration_ms: 0,
+                            telemetry: Telemetry::default(),
                             run_result: empty_run_result(),
                             audit: empty_audit("BLOCKED"),
                             test_result: None,
@@ -1756,6 +1776,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             let mut last_eligible = false;
             let mut last_ineligible_reason = String::new();
             let mut attempts_done: u32 = 0;
+            let mut task_telemetry = Telemetry::default();
+            let task_start = Instant::now();
 
             for attempt in 1..=max_attempts {
                 attempts_done = attempt;
@@ -1778,6 +1800,18 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     );
                 }
 
+                let live_stdout_cb: Option<LineCallback> = if quiet {
+                    None
+                } else {
+                    Some(Arc::new(|line: &str| {
+                        if let Some(formatted) = telemetry::format_live_event(line) {
+                            let mut out = io::stdout();
+                            let _ = writeln!(out, "{formatted}");
+                            let _ = out.flush();
+                        }
+                    }))
+                };
+
                 let run_result = sandbox::run_pi_task(
                     &pi_invocation,
                     &wt_dir,
@@ -1795,7 +1829,16 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     fb_path_opt.as_deref(),
                     use_continue,
                     task_timeout,
+                    live_stdout_cb,
+                    !quiet,
                 )?;
+                let attempt_telemetry =
+                    telemetry::parse_events_telemetry(&events_path, run_result.duration_ms);
+                task_telemetry.merge_from(&attempt_telemetry);
+                job_state.telemetry.merge_from(&attempt_telemetry);
+                job_state.touch();
+                let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+
                 let after = git::snapshot_worktree(&tc.git, &wt_dir)?;
                 let task_audit = audit::audit_task(
                     &initial_before,
@@ -1816,6 +1859,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         task_timeout,
                         &test_stdout_path,
                         &test_stderr_path,
+                        !quiet,
                     )?)
                 } else {
                     None
@@ -1838,6 +1882,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         .as_ref()
                         .map(fmt_exit_pub)
                         .unwrap_or_else(|| "skipped".to_string()),
+                    duration_ms: run_result.duration_ms,
+                    telemetry: attempt_telemetry,
                     failure_reasons: analysis.reasons.clone(),
                     resumed_session: use_continue,
                 });
@@ -1924,10 +1970,19 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             let ready_for_dependents = last_eligible && !merge_failed;
             task_outcomes.insert(task.name.clone(), (task_branch.clone(), ready_for_dependents));
 
+            let task_duration_ms = task_start.elapsed().as_millis() as u64;
+            task_telemetry.duration_ms = task_duration_ms;
+            task_telemetry.duration_secs = task_duration_ms / 1000;
+            task_telemetry.ensure_totals();
+
             log_line!(
                 quiet,
-                "Task '{}' finished: attempts={attempts_done} process={} worker={} security={}{}",
+                "Task '{}' finished: attempts={attempts_done} duration={} tokens={} tools={} turns={} process={} worker={} security={}{}",
                 task.name,
+                telemetry::format_duration_ms(task_duration_ms),
+                task_telemetry.total_tokens,
+                task_telemetry.tool_calls,
+                task_telemetry.turns,
                 if process_ok { "ok" } else { "failed" },
                 last_audit.worker_status,
                 if last_audit.secure { "SECURE" } else { "UNSECURE" },
@@ -1938,6 +1993,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 name: task.name.clone(),
                 agent_name: task_agent.name.clone(),
                 model_name: task_model,
+                prompt_version: task_prompt_version,
                 branch: task_branch,
                 base_ref,
                 worktree: wt_dir,
@@ -1951,6 +2007,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 skipped: false,
                 reused: false,
                 reused_from_run: None,
+                duration_ms: task_duration_ms,
+                telemetry: task_telemetry,
                 run_result: last_run_result,
                 audit: last_audit,
                 test_result: last_test_result,
@@ -1973,12 +2031,14 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
         None => (None, None),
     };
 
+    let total_job_duration_ms = job_start.elapsed().as_millis() as u64;
     let report = HandoffReport {
         job_name: loaded.name.clone(),
         job_dir: loaded.job_dir.clone(),
         run_number,
         agent_name: ctx.default_agent.name,
         model_name: cfg.model_name.clone(),
+        prompt_version: default_prompt_version,
         model_base_url: cfg.model_base_url.clone(),
         model_status: ctx.model_status,
         project_dir: loaded.project_dir.clone(),
@@ -1988,6 +2048,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
         dependency_mode: dep_mode,
         resumed_from_run,
         resumed_from_log_dir,
+        duration_ms: total_job_duration_ms,
         run_log_dir: run_log_dir.clone(),
         setup_stage,
         tasks: task_records,
@@ -2000,6 +2061,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     job_state.current_task = None;
     job_state.current_attempt = None;
     job_state.tasks_completed = summary.tasks.len();
+    job_state.telemetry = summary.telemetry.clone();
     job_state.overall_status = Some(summary.overall_status.clone());
     job_state.exit_code = Some(summary.exit_code);
     job_state.handoff_path = Some(summary.handoff_path.clone());
@@ -2065,6 +2127,7 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             duration_secs: 1,
+            duration_ms: 1000,
             stdout: String::new(),
             stderr: String::new(),
         }
@@ -2080,6 +2143,7 @@ mod tests {
             exit_code: None,
             timed_out: true,
             duration_secs: 10,
+            duration_ms: 10000,
             stdout: String::new(),
             stderr: String::new(),
         };
@@ -2087,6 +2151,7 @@ mod tests {
             exit_code: Some(101),
             timed_out: false,
             duration_secs: 2,
+            duration_ms: 2000,
             stdout: "test failed".to_string(),
             stderr: "assertion error".to_string(),
         };

@@ -6,6 +6,7 @@ use crate::config::{
     upsert_agent_profile,
 };
 use crate::deps;
+use crate::eval;
 use crate::history;
 use crate::job;
 use crate::orchestrate;
@@ -81,6 +82,10 @@ fn print_help() {
     println!("      Inspect active or finished jobs (and compact handoffs)");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
+    println!("  /eval [--job <name>] [--agent <name>] [--model <name>] [--prompt-version <v>] [--since <YYYY-MM-DD>] [--limit <n>] [--group-by agent|model|agent-model|all] [--include-reused] [--json]");
+    println!("      Show pass-rate, retry, security, token, tool-call, and duration metrics (alias: /stats)");
+    println!("  /compare <A> <B> [--agent-a .. --agent-b ..] [--model-a .. --model-b ..] [--prompt-a .. --prompt-b ..] [--job <name>] [--include-reused] [--json]");
+    println!("      Compare two runs (job_id, job:run, #index, path) or two agent/model/prompt cohorts");
     println!("  /health");
     println!("      Check model server connection health");
     println!("  /jobs");
@@ -808,6 +813,216 @@ fn handle_history(config_override: Option<&Path>, args: &[String]) -> Result<(),
     Ok(())
 }
 
+fn handle_eval(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let runs = history::collect_runs(Path::new(&cfg.logs_dir));
+
+    let mut filter = eval::EvalFilter::default();
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--job" => {
+                i += 1;
+                filter.job = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+            }
+            "--agent" => {
+                i += 1;
+                filter.agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+            }
+            "--model" => {
+                i += 1;
+                filter.model = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model".to_string())?);
+            }
+            "--prompt-version" => {
+                i += 1;
+                filter.prompt_version = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-version".to_string())?);
+            }
+            "--since" => {
+                i += 1;
+                filter.since = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --since".to_string())?);
+            }
+            "--limit" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --limit".to_string())?;
+                filter.limit = Some(raw.parse().map_err(|_| "--limit must be a positive integer.".to_string())?);
+            }
+            "--group-by" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --group-by".to_string())?;
+                filter.group_by = eval::GroupBy::parse(raw)?;
+            }
+            "--include-reused" => filter.include_reused = true,
+            "--json" => json_output = true,
+            other => return Err(format!("Unknown /eval option: {other}")),
+        }
+        i += 1;
+    }
+
+    let report = eval::compute_eval_report(&runs, &filter);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        eval::print_eval_report(&report);
+    }
+    Ok(())
+}
+
+fn handle_compare(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let runs = history::collect_runs(Path::new(&cfg.logs_dir));
+
+    let mut pos: Vec<String> = Vec::new();
+    let mut agent_a: Option<String> = None;
+    let mut agent_b: Option<String> = None;
+    let mut model_a: Option<String> = None;
+    let mut model_b: Option<String> = None;
+    let mut prompt_a: Option<String> = None;
+    let mut prompt_b: Option<String> = None;
+    let mut job: Option<String> = None;
+    let mut since: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut include_reused = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent-a" => {
+                i += 1;
+                agent_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent-a".to_string())?);
+            }
+            "--agent-b" => {
+                i += 1;
+                agent_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent-b".to_string())?);
+            }
+            "--model-a" => {
+                i += 1;
+                model_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model-a".to_string())?);
+            }
+            "--model-b" => {
+                i += 1;
+                model_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model-b".to_string())?);
+            }
+            "--prompt-a" => {
+                i += 1;
+                prompt_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-a".to_string())?);
+            }
+            "--prompt-b" => {
+                i += 1;
+                prompt_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-b".to_string())?);
+            }
+            "--job" => {
+                i += 1;
+                job = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+            }
+            "--since" => {
+                i += 1;
+                since = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --since".to_string())?);
+            }
+            "--limit" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --limit".to_string())?;
+                limit = Some(raw.parse().map_err(|_| "--limit must be a positive integer.".to_string())?);
+            }
+            "--include-reused" => include_reused = true,
+            "--json" => json_output = true,
+            other if !other.starts_with('-') => pos.push(other.to_string()),
+            other => return Err(format!("Unknown /compare option: {other}")),
+        }
+        i += 1;
+    }
+
+    let has_cohort_flags = agent_a.is_some()
+        || agent_b.is_some()
+        || model_a.is_some()
+        || model_b.is_some()
+        || prompt_a.is_some()
+        || prompt_b.is_some();
+
+    let report = if has_cohort_flags {
+        let fa = eval::EvalFilter {
+            job: job.clone(),
+            agent: agent_a,
+            model: model_a,
+            prompt_version: prompt_a,
+            since: since.clone(),
+            limit,
+            include_reused,
+            group_by: eval::GroupBy::All,
+        };
+        let fb = eval::EvalFilter {
+            job,
+            agent: agent_b,
+            model: model_b,
+            prompt_version: prompt_b,
+            since,
+            limit,
+            include_reused,
+            group_by: eval::GroupBy::All,
+        };
+        eval::compare_cohorts(&runs, "A", &fa, "B", &fb)
+    } else if pos.len() >= 2 {
+        match (
+            eval::resolve_run_selector(&runs, &pos[0]),
+            eval::resolve_run_selector(&runs, &pos[1]),
+        ) {
+            (Some(ra), Some(rb)) => eval::compare_runs(&ra, &rb, include_reused),
+            _ => {
+                let fa = eval::EvalFilter {
+                    job: job.clone(),
+                    agent: Some(pos[0].clone()),
+                    since: since.clone(),
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::Agent,
+                    ..eval::EvalFilter::default()
+                };
+                let fb = eval::EvalFilter {
+                    job,
+                    agent: Some(pos[1].clone()),
+                    since,
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::Agent,
+                    ..eval::EvalFilter::default()
+                };
+                let rep = eval::compare_cohorts(
+                    &runs,
+                    &format!("agent={}", pos[0]),
+                    &fa,
+                    &format!("agent={}", pos[1]),
+                    &fb,
+                );
+                if rep.stats_a.tasks_total == 0 && rep.stats_b.tasks_total == 0 {
+                    return Err(format!(
+                        "Could not resolve '{}' and '{}' as runs or agent names.",
+                        pos[0], pos[1]
+                    ));
+                }
+                rep
+            }
+        }
+    } else {
+        return Err("Usage: /compare <A> <B> [--json] or /compare --agent-a <a> --agent-b <b>".to_string());
+    };
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        eval::print_compare_report(&report);
+    }
+    Ok(())
+}
+
 fn handle_jobs(config_override: Option<&Path>) -> Result<(), String> {
     let cfg_path = resolve_config_path(config_override)?;
     let cfg = load_config(&cfg_path)?;
@@ -894,6 +1109,8 @@ pub fn run_shell(config_override: Option<&Path>) -> Result<(), String> {
             "status" => handle_status(config_override, args),
             "health" => handle_health(config_override),
             "history" | "logs" | "runs" => handle_history(config_override, args),
+            "eval" | "stats" => handle_eval(config_override, args),
+            "compare" => handle_compare(config_override, args),
             "jobs" => handle_jobs(config_override),
             "agents" => handle_agents(config_override),
             "deps" => {

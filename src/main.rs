@@ -2,6 +2,7 @@ mod agents;
 mod audit;
 mod config;
 mod deps;
+mod eval;
 mod git;
 mod handoff;
 mod history;
@@ -12,6 +13,7 @@ mod runner;
 mod sandbox;
 mod setup;
 mod shell;
+mod telemetry;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -51,6 +53,55 @@ enum Commands {
     History {
         #[arg(value_name = "INDEX")]
         index: Option<usize>,
+    },
+    #[command(visible_alias = "stats")]
+    Eval {
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        prompt_version: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value = "all")]
+        group_by: String,
+        #[arg(long)]
+        include_reused: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Compare {
+        #[arg(value_name = "A")]
+        a: Option<String>,
+        #[arg(value_name = "B")]
+        b: Option<String>,
+        #[arg(long)]
+        agent_a: Option<String>,
+        #[arg(long)]
+        agent_b: Option<String>,
+        #[arg(long)]
+        model_a: Option<String>,
+        #[arg(long)]
+        model_b: Option<String>,
+        #[arg(long)]
+        prompt_a: Option<String>,
+        #[arg(long)]
+        prompt_b: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        include_reused: bool,
+        #[arg(long)]
+        json: bool,
     },
     Config {
         #[command(subcommand)]
@@ -401,6 +452,181 @@ fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<u
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_eval_cli(
+    config_override: Option<&std::path::Path>,
+    job: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
+    prompt_version: Option<String>,
+    since: Option<String>,
+    limit: Option<usize>,
+    group_by_raw: &str,
+    include_reused: bool,
+    json: bool,
+) -> Result<(), String> {
+    let group_by = eval::GroupBy::parse(group_by_raw)?;
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let runs = history::collect_runs(std::path::Path::new(&cfg.logs_dir));
+    let filter = eval::EvalFilter {
+        job,
+        agent,
+        model,
+        prompt_version,
+        since,
+        limit,
+        include_reused,
+        group_by,
+    };
+    let report = eval::compute_eval_report(&runs, &filter);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        eval::print_eval_report(&report);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_compare_cli(
+    config_override: Option<&std::path::Path>,
+    a: Option<String>,
+    b: Option<String>,
+    agent_a: Option<String>,
+    agent_b: Option<String>,
+    model_a: Option<String>,
+    model_b: Option<String>,
+    prompt_a: Option<String>,
+    prompt_b: Option<String>,
+    job: Option<String>,
+    since: Option<String>,
+    limit: Option<usize>,
+    include_reused: bool,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let runs = history::collect_runs(std::path::Path::new(&cfg.logs_dir));
+
+    let has_cohort_flags = agent_a.is_some()
+        || agent_b.is_some()
+        || model_a.is_some()
+        || model_b.is_some()
+        || prompt_a.is_some()
+        || prompt_b.is_some();
+
+    let report = if has_cohort_flags {
+        let label_a = cohort_label("A", agent_a.as_deref(), model_a.as_deref(), prompt_a.as_deref());
+        let label_b = cohort_label("B", agent_b.as_deref(), model_b.as_deref(), prompt_b.as_deref());
+        let fa = eval::EvalFilter {
+            job: job.clone(),
+            agent: agent_a,
+            model: model_a,
+            prompt_version: prompt_a,
+            since: since.clone(),
+            limit,
+            include_reused,
+            group_by: eval::GroupBy::All,
+        };
+        let fb = eval::EvalFilter {
+            job,
+            agent: agent_b,
+            model: model_b,
+            prompt_version: prompt_b,
+            since,
+            limit,
+            include_reused,
+            group_by: eval::GroupBy::All,
+        };
+        eval::compare_cohorts(&runs, &label_a, &fa, &label_b, &fb)
+    } else {
+        let sa = a
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Provide two targets (<A> <B>) or cohort flags (--agent-a/--agent-b, --model-a/--model-b, --prompt-a/--prompt-b).".to_string())?;
+        let sb = b
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Provide both <A> and <B> to compare.".to_string())?;
+        match (
+            eval::resolve_run_selector(&runs, sa),
+            eval::resolve_run_selector(&runs, sb),
+        ) {
+            (Some(ra), Some(rb)) => eval::compare_runs(&ra, &rb, include_reused),
+            _ => {
+                let fa = eval::EvalFilter {
+                    job: job.clone(),
+                    agent: Some(sa.to_string()),
+                    since: since.clone(),
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::Agent,
+                    ..eval::EvalFilter::default()
+                };
+                let fb = eval::EvalFilter {
+                    job,
+                    agent: Some(sb.to_string()),
+                    since,
+                    limit,
+                    include_reused,
+                    group_by: eval::GroupBy::Agent,
+                    ..eval::EvalFilter::default()
+                };
+                let rep = eval::compare_cohorts(
+                    &runs,
+                    &format!("agent={sa}"),
+                    &fa,
+                    &format!("agent={sb}"),
+                    &fb,
+                );
+                if rep.stats_a.tasks_total == 0 && rep.stats_b.tasks_total == 0 {
+                    return Err(format!(
+                        "Could not resolve '{sa}' and '{sb}' as run selectors (job_id, job:run, #index, or summary.json path) or agent names."
+                    ));
+                }
+                rep
+            }
+        }
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        eval::print_compare_report(&report);
+    }
+    Ok(())
+}
+
+fn cohort_label(
+    fallback: &str,
+    agent: Option<&str>,
+    model: Option<&str>,
+    prompt: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = agent.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("agent={a}"));
+    }
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("model={m}"));
+    }
+    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) {
+        parts.push(format!("prompt={p}"));
+    }
+    if parts.is_empty() {
+        format!("cohort-{fallback}")
+    } else {
+        parts.join(",")
+    }
+}
+
 fn emit_run_result(result: Result<history::RunSummary, String>, json: bool) -> ExitCode {
     match result {
         Ok(summary) => {
@@ -675,6 +901,8 @@ fn main() -> ExitCode {
             | Some(Commands::Status { json: true, .. })
             | Some(Commands::Jobs { json: true })
             | Some(Commands::Agents { json: true })
+            | Some(Commands::Eval { json: true, .. })
+            | Some(Commands::Compare { json: true, .. })
     );
 
     match cli.command {
@@ -970,6 +1198,58 @@ fn main() -> ExitCode {
                 Some(Commands::History { index }) => {
                     handle_history_cli(cli.config.as_deref(), index)
                 }
+                Some(Commands::Eval {
+                    job,
+                    agent,
+                    model,
+                    prompt_version,
+                    since,
+                    limit,
+                    group_by,
+                    include_reused,
+                    json,
+                }) => handle_eval_cli(
+                    cli.config.as_deref(),
+                    job,
+                    agent,
+                    model,
+                    prompt_version,
+                    since,
+                    limit,
+                    &group_by,
+                    include_reused,
+                    json,
+                ),
+                Some(Commands::Compare {
+                    a,
+                    b,
+                    agent_a,
+                    agent_b,
+                    model_a,
+                    model_b,
+                    prompt_a,
+                    prompt_b,
+                    job,
+                    since,
+                    limit,
+                    include_reused,
+                    json,
+                }) => handle_compare_cli(
+                    cli.config.as_deref(),
+                    a,
+                    b,
+                    agent_a,
+                    agent_b,
+                    model_a,
+                    model_b,
+                    prompt_a,
+                    prompt_b,
+                    job,
+                    since,
+                    limit,
+                    include_reused,
+                    json,
+                ),
                 Some(Commands::Config { action }) => {
                     handle_config_cli(cli.config.as_deref(), action)
                 }
