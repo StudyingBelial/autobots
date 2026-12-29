@@ -23,9 +23,31 @@ pub fn exit_code_for_status(status: &str) -> u8 {
 
 // --- schema ---
 
+fn default_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptSummary {
+    pub attempt: u32,
+    pub process: String,
+    pub process_ok: bool,
+    pub worker_status: String,
+    pub security: String,
+    pub test_result: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_reasons: Vec<String>,
+    #[serde(default)]
+    pub resumed_session: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub name: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub model_name: String,
     pub process: String,
     pub process_ok: bool,
     pub worker_status: String,
@@ -33,20 +55,52 @@ pub struct TaskSummary {
     pub test_result: String,
     pub branch: String,
     #[serde(default)]
+    pub base_ref: String,
+    #[serde(default = "default_one")]
+    pub attempts: u32,
+    #[serde(default)]
+    pub retried: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_history: Vec<AttemptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
+    #[serde(default)]
     pub merge_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_note: Option<String>,
     #[serde(default)]
     pub skipped: bool,
+    #[serde(default)]
+    pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_run: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
     pub job_name: String,
+    #[serde(default)]
+    pub job_dir: String,
     pub run_number: u32,
     pub timestamp: String,
     pub agent_name: String,
     pub model_name: String,
+    #[serde(default)]
+    pub project_dir: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub job_branch: String,
+    #[serde(default)]
+    pub dependency_mode: String,
+    #[serde(default)]
+    pub handoff_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_run: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_log_dir: Option<String>,
+    #[serde(default)]
+    pub total_retries: u32,
     pub overall_status: String,
     #[serde(default)]
     pub exit_code: u8,
@@ -61,6 +115,25 @@ pub struct RunSummary {
     pub log_dir: String,
     pub handoff_path: String,
     pub tasks: Vec<TaskSummary>,
+}
+
+impl TaskSummary {
+    pub fn passed_cleanly(&self) -> bool {
+        if self.skipped || self.merge_failed || !self.process_ok {
+            return false;
+        }
+        if !self.security.eq_ignore_ascii_case("SECURE") {
+            return false;
+        }
+        if matches!(
+            self.worker_status.to_ascii_uppercase().as_str(),
+            "FAIL" | "BLOCKED"
+        ) {
+            return false;
+        }
+        let test_trimmed = self.test_result.trim();
+        test_trimmed.eq_ignore_ascii_case("skipped") || test_trimmed.starts_with("exit 0 ")
+    }
 }
 
 // --- persistence ---
@@ -87,6 +160,10 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
     let mut timestamp = String::new();
     let mut agent_name = String::new();
     let mut model_name = String::new();
+    let mut project_dir = String::new();
+    let mut base_branch = String::new();
+    let mut job_branch = String::new();
+    let mut dependency_mode = String::new();
     let mut security = "UNKNOWN".to_string();
     let mut task_failures: usize = 0;
     let mut test_failures: usize = 0;
@@ -108,6 +185,14 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
             agent_name = v.trim().to_string();
         } else if let Some(v) = trimmed.strip_prefix("- Model: ") {
             model_name = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("- Project: ") {
+            project_dir = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("- Base branch: ") {
+            base_branch = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("- Job branch: ") {
+            job_branch = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("- Dependency mode: ") {
+            dependency_mode = v.trim().to_string();
         } else if let Some(v) = trimmed.strip_prefix("- Root sandbox: ") {
             let val = v.trim();
             if val != "(none)" {
@@ -138,15 +223,24 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
                 let skipped = cols[1].eq_ignore_ascii_case("skipped");
                 tasks.push(TaskSummary {
                     name: cols[0].to_string(),
+                    agent_name: agent_name.clone(),
+                    model_name: model_name.clone(),
                     process: cols[1].to_string(),
                     process_ok: proc_ok,
                     worker_status: cols[2].to_string(),
                     security: cols[3].to_string(),
                     test_result: cols[4].to_string(),
                     branch: cols[5].trim_matches('`').to_string(),
+                    base_ref: String::new(),
+                    attempts: 1,
+                    retried: false,
+                    attempt_history: Vec::new(),
+                    stopped_reason: None,
                     merge_failed: false,
                     merge_note: None,
                     skipped,
+                    reused: false,
+                    reused_from_run: None,
                 });
             }
         }
@@ -161,10 +255,19 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
     let exit_code = exit_code_for_status(&overall_status);
     Some(RunSummary {
         job_name,
+        job_dir: String::new(),
         run_number,
         timestamp,
         agent_name,
         model_name,
+        project_dir,
+        base_branch,
+        job_branch,
+        dependency_mode,
+        handoff_dir: String::new(),
+        resumed_from_run: None,
+        resumed_from_log_dir: None,
+        total_retries: 0,
         overall_status,
         exit_code,
         security,
@@ -287,6 +390,12 @@ pub fn print_run_detail(run: &RunSummary) {
     println!("Date:     {}", run.timestamp);
     println!("Agent:    {}", run.agent_name);
     println!("Model:    {}", run.model_name);
+    if let Some(prev) = run.resumed_from_run {
+        println!("Resumed:  from run-{prev}");
+    }
+    if run.total_retries > 0 {
+        println!("Retries:  {}", run.total_retries);
+    }
     println!("Status:   {}", run.overall_status);
     println!("Security: {}", run.security);
     println!("Handoff:  {}", run.handoff_path);
@@ -296,14 +405,24 @@ pub fn print_run_detail(run: &RunSummary) {
         return;
     }
     println!(
-        "\n{:<22} {:<16} {:<10} {:<10} {:<16} {}",
-        "Task", "Process", "Worker", "Security", "Test", "Branch"
+        "\n{:<20} {:<10} {:<5} {:<16} {:<10} {:<10} {:<16} {}",
+        "Task", "Agent", "Tries", "Process", "Worker", "Security", "Test", "Branch"
     );
-    println!("{}", "-".repeat(94));
+    println!("{}", "-".repeat(108));
     for t in &run.tasks {
+        let tries = if t.reused {
+            "reuse".to_string()
+        } else {
+            t.attempts.to_string()
+        };
+        let agent_col = if t.agent_name.is_empty() {
+            run.agent_name.as_str()
+        } else {
+            t.agent_name.as_str()
+        };
         println!(
-            "{:<22} {:<16} {:<10} {:<10} {:<16} {}",
-            t.name, t.process, t.worker_status, t.security, t.test_result, t.branch
+            "{:<20} {:<10} {:<5} {:<16} {:<10} {:<10} {:<16} {}",
+            t.name, agent_col, tries, t.process, t.worker_status, t.security, t.test_result, t.branch
         );
     }
 }
@@ -358,7 +477,71 @@ mod tests {
         assert_eq!(parsed.exit_code, 0);
         assert_eq!(parsed.merge_failures, 0);
         assert_eq!(parsed.root_sandbox_dir, "");
+        assert_eq!(parsed.total_retries, 0);
+        assert_eq!(parsed.resumed_from_run, None);
         assert!(!parsed.tasks[0].merge_failed);
         assert!(!parsed.tasks[0].skipped);
+        assert_eq!(parsed.tasks[0].attempts, 1);
+        assert!(!parsed.tasks[0].retried);
+        assert!(!parsed.tasks[0].reused);
+        assert!(parsed.tasks[0].passed_cleanly());
+    }
+
+    #[test]
+    fn task_passed_cleanly_checks_all_gates() {
+        let base = TaskSummary {
+            name: "t".to_string(),
+            agent_name: "cinis".to_string(),
+            model_name: "m".to_string(),
+            process: "exit 0 (2s)".to_string(),
+            process_ok: true,
+            worker_status: "PASS".to_string(),
+            security: "SECURE".to_string(),
+            test_result: "exit 0 (1s)".to_string(),
+            branch: "task/demo/t".to_string(),
+            base_ref: "job/demo".to_string(),
+            attempts: 2,
+            retried: true,
+            attempt_history: Vec::new(),
+            stopped_reason: None,
+            merge_failed: false,
+            merge_note: None,
+            skipped: false,
+            reused: false,
+            reused_from_run: None,
+        };
+        assert!(base.passed_cleanly());
+
+        let mut t = base.clone();
+        t.test_result = "skipped".to_string();
+        assert!(t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.test_result = "exit 101 (1s)".to_string();
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.process_ok = false;
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.security = "UNSECURE".to_string();
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.worker_status = "FAIL".to_string();
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.worker_status = "BLOCKED".to_string();
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.merge_failed = true;
+        assert!(!t.passed_cleanly());
+
+        let mut t = base.clone();
+        t.skipped = true;
+        assert!(!t.passed_cleanly());
     }
 }

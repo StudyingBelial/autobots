@@ -173,13 +173,25 @@ pub fn run_powershell_cmd(
     spawn_and_capture(cmd, timeout, Some(stdout_path), Some(stderr_path))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_pi_task(
+pub fn has_session_files(session_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(session_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                .unwrap_or(false)
+            && p.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    })
+}
+
+fn build_pi_command(
     invocation: &PiInvocation,
     worktree_dir: &Path,
     session_dir: &Path,
-    events_path: &Path,
-    stderr_path: &Path,
     provider: &str,
     model: &str,
     agents_md: Option<&Path>,
@@ -188,8 +200,9 @@ pub fn run_pi_task(
     extensions: &[String],
     skills: &[String],
     instructions_path: &Path,
-    timeout: Duration,
-) -> Result<RunResult, String> {
+    feedback_path: Option<&Path>,
+    continue_session: bool,
+) -> Command {
     let mut cmd = match invocation {
         PiInvocation::NodeLauncher { node, launcher } => {
             let mut c = Command::new(node);
@@ -202,6 +215,9 @@ pub fn run_pi_task(
     cmd.current_dir(strip_win_prefix(worktree_dir));
     cmd.args(["--provider", provider, "--model", model]);
     cmd.arg("--session-dir").arg(strip_win_prefix(session_dir));
+    if continue_session {
+        cmd.arg("--continue");
+    }
 
     if let Some(md) = agents_md {
         cmd.arg("--append-system-prompt").arg(strip_win_prefix(md));
@@ -225,9 +241,123 @@ pub fn run_pi_task(
         }
     }
 
-    let at_file = format!("@{}", strip_win_prefix(instructions_path).display());
-    cmd.args(["--mode", "json", "--print", "--", &at_file]);
-    cmd.arg("Follow the attached instructions strictly and stay inside the allowed write bounds.");
+    cmd.args(["--mode", "json", "--print", "--"]);
+    if let Some(fb) = feedback_path {
+        if !continue_session {
+            let at_instructions = format!("@{}", strip_win_prefix(instructions_path).display());
+            cmd.arg(&at_instructions);
+        }
+        let at_feedback = format!("@{}", strip_win_prefix(fb).display());
+        cmd.arg(&at_feedback);
+        cmd.arg("Address all issues in the feedback file strictly, stay inside the allowed write bounds, and end with STATUS: PASS, STATUS: FAIL, or STATUS: BLOCKED.");
+    } else {
+        let at_file = format!("@{}", strip_win_prefix(instructions_path).display());
+        cmd.arg(&at_file);
+        cmd.arg("Follow the attached instructions strictly and stay inside the allowed write bounds.");
+    }
 
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_pi_task(
+    invocation: &PiInvocation,
+    worktree_dir: &Path,
+    session_dir: &Path,
+    events_path: &Path,
+    stderr_path: &Path,
+    provider: &str,
+    model: &str,
+    agents_md: Option<&Path>,
+    tools: &[String],
+    exclude_tools: &[String],
+    extensions: &[String],
+    skills: &[String],
+    instructions_path: &Path,
+    feedback_path: Option<&Path>,
+    continue_session: bool,
+    timeout: Duration,
+) -> Result<RunResult, String> {
+    let cmd = build_pi_command(
+        invocation,
+        worktree_dir,
+        session_dir,
+        provider,
+        model,
+        agents_md,
+        tools,
+        exclude_tools,
+        extensions,
+        skills,
+        instructions_path,
+        feedback_path,
+        continue_session,
+    );
     spawn_and_capture(cmd, timeout, Some(events_path), Some(stderr_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn build_pi_command_uses_continue_and_feedback_properly() {
+        let inv = PiInvocation::Direct(std::path::PathBuf::from("pi"));
+        let wt = Path::new(r"C:\wt");
+        let sess = Path::new(r"C:\sess");
+        let instr = Path::new(r"C:\job\t1\instructions.txt");
+        let fb = Path::new(r"C:\logs\feedback.txt");
+
+        let first = build_pi_command(
+            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, None, false,
+        );
+        let first_args: Vec<String> = first
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!first_args.iter().any(|a| a == "--continue"));
+        assert!(first_args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
+
+        let cont = build_pi_command(
+            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, Some(fb), true,
+        );
+        let cont_args: Vec<String> = cont
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(cont_args.iter().any(|a| a == "--continue"));
+        assert!(!cont_args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
+        assert!(cont_args.iter().any(|a| a == r"@C:\logs\feedback.txt"));
+
+        let fresh_retry = build_pi_command(
+            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, Some(fb), false,
+        );
+        let fresh_args: Vec<String> = fresh_retry
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!fresh_args.iter().any(|a| a == "--continue"));
+        assert!(fresh_args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
+        assert!(fresh_args.iter().any(|a| a == r"@C:\logs\feedback.txt"));
+    }
+
+    #[test]
+    fn has_session_files_detects_non_empty_jsonl() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("automationjob-sess-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!has_session_files(&dir));
+
+        fs::write(dir.join("empty.jsonl"), "").unwrap();
+        assert!(!has_session_files(&dir));
+
+        fs::write(dir.join("s1.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+        assert!(has_session_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

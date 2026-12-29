@@ -164,6 +164,11 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
         model_load_bat,
         model_start_timeout: existing.as_ref().map(|c| c.model_start_timeout).unwrap_or(180),
         task_timeout_secs: existing.as_ref().map(|c| c.task_timeout_secs).unwrap_or(600),
+        max_retries: existing.as_ref().map(|c| c.max_retries).unwrap_or(0),
+        retry_stop_on: existing
+            .as_ref()
+            .map(|c| c.retry_stop_on.clone())
+            .unwrap_or_default(),
         root_sandbox_dir: existing
             .as_ref()
             .map(|c| c.root_sandbox_dir.clone())

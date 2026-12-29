@@ -47,6 +47,10 @@ pub struct Config {
     #[serde(default = "default_task_timeout")]
     pub task_timeout_secs: u64,
     #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default)]
+    pub retry_stop_on: Vec<String>,
+    #[serde(default)]
     pub root_sandbox_dir: String,
     #[serde(default)]
     pub handoff_dir: String,
@@ -326,6 +330,15 @@ pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("model_api_key:       {}", cfg.model_api_key);
     println!("model_start_timeout: {}", cfg.model_start_timeout);
     println!("task_timeout_secs:   {}", cfg.task_timeout_secs);
+    println!("max_retries:         {}", cfg.max_retries);
+    println!(
+        "retry_stop_on:       {}",
+        if cfg.retry_stop_on.is_empty() {
+            "(none - retry all failures)".to_string()
+        } else {
+            cfg.retry_stop_on.join(", ")
+        }
+    );
     println!(
         "root_sandbox_dir:    {}",
         if cfg.root_sandbox_dir.trim().is_empty() {
@@ -523,6 +536,41 @@ pub fn remove_extra_agents_dir(cfg: &mut Config, raw_path: &str) -> Result<bool,
     Ok(cfg.extra_agents_dirs.len() < before)
 }
 
+pub fn normalize_stop_condition(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "unsecure" | "security" | "out_of_bounds" | "out-of-bounds" => Ok("unsecure".to_string()),
+        "timeout" | "timed_out" | "timed-out" => Ok("timeout".to_string()),
+        "blocked" => Ok("blocked".to_string()),
+        "fail" | "worker_fail" | "worker-fail" => Ok("worker_fail".to_string()),
+        "test" | "test_fail" | "test_failed" | "test-failed" => Ok("test_failed".to_string()),
+        "process" | "process_fail" | "process_failed" | "process-failed" => {
+            Ok("process_failed".to_string())
+        }
+        other => Err(format!(
+            "Unknown stop condition '{other}'. Valid values: unsecure, timeout, blocked, worker_fail, test_failed, process_failed (or 'none' to clear)."
+        )),
+    }
+}
+
+pub fn parse_stop_conditions(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in trimmed.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let norm = normalize_stop_condition(s)?;
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
 pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Result<bool, String> {
     let val = raw_value.trim().trim_matches('"');
     let clearable = if val == "-" { "" } else { val };
@@ -580,6 +628,15 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
             }
             cfg.task_timeout_secs = secs;
         }
+        "max_retries" => {
+            let retries: u32 = val
+                .parse()
+                .map_err(|_| "max_retries must be a non-negative integer.".to_string())?;
+            cfg.max_retries = retries;
+        }
+        "retry_stop_on" => {
+            cfg.retry_stop_on = parse_stop_conditions(val)?;
+        }
         "root_sandbox_dir" => cfg.root_sandbox_dir = clearable.to_string(),
         "handoff_dir" => cfg.handoff_dir = clearable.to_string(),
         "base_branch" => {
@@ -623,7 +680,7 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
         }
         other => {
             return Err(format!(
-                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir"
+                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, max_retries, retry_stop_on, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir"
             ));
         }
     }
@@ -714,6 +771,8 @@ mod tests {
             model_load_bat: String::new(),
             model_start_timeout: default_model_timeout(),
             task_timeout_secs: default_task_timeout(),
+            max_retries: 0,
+            retry_stop_on: Vec::new(),
             root_sandbox_dir: String::new(),
             handoff_dir: String::new(),
             base_branch: default_base_branch(),
@@ -826,5 +885,23 @@ mod tests {
 
         assert!(remove_agent_profile(&mut cfg, "reviewer").unwrap());
         assert!(!remove_agent_profile(&mut cfg, "reviewer").unwrap());
+    }
+
+    #[test]
+    fn retry_config_keys_and_stop_conditions_validate() {
+        let mut cfg = test_config();
+        update_config_value(&mut cfg, "max_retries", "3").unwrap();
+        assert_eq!(cfg.max_retries, 3);
+        assert!(update_config_value(&mut cfg, "max_retries", "-1").is_err());
+
+        update_config_value(&mut cfg, "retry_stop_on", "security, timeout, blocked").unwrap();
+        assert_eq!(cfg.retry_stop_on, vec!["unsecure", "timeout", "blocked"]);
+        update_config_value(&mut cfg, "retry_stop_on", "none").unwrap();
+        assert!(cfg.retry_stop_on.is_empty());
+        assert!(update_config_value(&mut cfg, "retry_stop_on", "bogus").is_err());
+
+        let err = update_config_value(&mut cfg, "nope", "x").unwrap_err();
+        assert!(err.contains("max_retries"));
+        assert!(err.contains("retry_stop_on"));
     }
 }

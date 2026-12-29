@@ -1,8 +1,9 @@
 use crate::agents;
 use crate::config::{
-    add_extra_agents_dir, load_config, print_agent_profile, print_agent_profiles, print_config,
-    remove_agent_profile, remove_extra_agents_dir, resolve_config_path, save_config,
-    sync_pi_models_json, update_config_value, upsert_agent_profile,
+    add_extra_agents_dir, load_config, parse_stop_conditions, print_agent_profile,
+    print_agent_profiles, print_config, remove_agent_profile, remove_extra_agents_dir,
+    resolve_config_path, save_config, sync_pi_models_json, update_config_value,
+    upsert_agent_profile,
 };
 use crate::deps;
 use crate::history;
@@ -67,8 +68,10 @@ fn print_banner(config_override: Option<&Path>) {
 
 fn print_help() {
     println!("Commands:");
-    println!("  /run [job] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
+    println!("  /run [job] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
     println!("      Run a job by name (in jobs dir), folder path, or job.json path");
+    println!("  /resume [job|log-dir] [--run <n>] [--log-dir <path>] [--agent <name>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
+    println!("      Resume a previous run, reusing cleanly passed tasks and re-running failed/blocked ones");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
     println!("  /health");
@@ -231,6 +234,9 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
     let mut agent_override: Option<String> = None;
     let mut branch_override: Option<String> = None;
     let mut handoff_override: Option<String> = None;
+    let mut max_retries_override: Option<u32> = None;
+    let mut stop_on_override: Option<Vec<String>> = None;
+    let mut no_continue_session = false;
     let mut no_model_start = false;
     let mut shutdown_override: Option<bool> = None;
     let mut non_interactive = false;
@@ -271,6 +277,26 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
                         .ok_or_else(|| "Missing value for --handoff".to_string())?,
                 );
             }
+            "--max-retries" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-retries".to_string())?;
+                max_retries_override = Some(
+                    raw.parse()
+                        .map_err(|_| "--max-retries must be a non-negative integer.".to_string())?,
+                );
+            }
+            "--stop-on" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --stop-on".to_string())?;
+                stop_on_override = Some(parse_stop_conditions(raw)?);
+            }
+            "--no-continue-session" => {
+                no_continue_session = true;
+            }
             "--no-model-start" => {
                 no_model_start = true;
             }
@@ -302,12 +328,125 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
         job_override: job_override.as_deref(),
         branch_override: branch_override.as_deref(),
         handoff_override: handoff_override.as_deref(),
+        max_retries_override,
+        stop_on_override: stop_on_override.as_deref(),
+        no_continue_session,
         no_model_start,
         shutdown_override,
         non_interactive,
         json_output,
     };
     let summary = runner::run_job(&opts)?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut run_number: Option<u32> = None;
+    let mut log_dir_override: Option<std::path::PathBuf> = None;
+    let mut agent_override: Option<String> = None;
+    let mut max_retries_override: Option<u32> = None;
+    let mut stop_on_override: Option<Vec<String>> = None;
+    let mut no_continue_session = false;
+    let mut no_model_start = false;
+    let mut shutdown_override: Option<bool> = None;
+    let mut non_interactive = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --run".to_string())?;
+                run_number = Some(
+                    raw.parse()
+                        .map_err(|_| "--run must be a positive integer.".to_string())?,
+                );
+            }
+            "--log-dir" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --log-dir".to_string())?;
+                log_dir_override = Some(std::path::PathBuf::from(raw));
+            }
+            "--agent" => {
+                i += 1;
+                agent_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent".to_string())?,
+                );
+            }
+            "--max-retries" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-retries".to_string())?;
+                max_retries_override = Some(
+                    raw.parse()
+                        .map_err(|_| "--max-retries must be a non-negative integer.".to_string())?,
+                );
+            }
+            "--stop-on" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --stop-on".to_string())?;
+                stop_on_override = Some(parse_stop_conditions(raw)?);
+            }
+            "--no-continue-session" => {
+                no_continue_session = true;
+            }
+            "--no-model-start" => {
+                no_model_start = true;
+            }
+            "--shutdown" => {
+                shutdown_override = Some(true);
+            }
+            "--no-shutdown" => {
+                shutdown_override = Some(false);
+            }
+            "--non-interactive" | "--yes" | "-y" => {
+                non_interactive = true;
+            }
+            "--json" => {
+                json_output = true;
+            }
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string());
+            }
+            other => {
+                return Err(format!("Unknown /resume option: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let opts = runner::ResumeOptions {
+        config_override,
+        target: target.as_deref(),
+        run_number,
+        log_dir_override: log_dir_override.as_deref(),
+        agent_override: agent_override.as_deref(),
+        max_retries_override,
+        stop_on_override: stop_on_override.as_deref(),
+        no_continue_session,
+        no_model_start,
+        shutdown_override,
+        non_interactive,
+        json_output,
+    };
+    let summary = runner::resume_job(&opts)?;
     if json_output {
         println!(
             "{}",
@@ -423,6 +562,7 @@ pub fn run_shell(config_override: Option<&Path>) -> Result<(), String> {
             }
             "config" => handle_config(config_override, args),
             "run" => handle_run(config_override, args),
+            "resume" => handle_resume(config_override, args),
             "health" => handle_health(config_override),
             "history" | "logs" | "runs" => handle_history(config_override, args),
             "jobs" => handle_jobs(config_override),

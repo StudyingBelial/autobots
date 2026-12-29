@@ -485,6 +485,12 @@ pub fn diff_stat(git_exe: &Path, wt_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+pub fn diff_full(git_exe: &Path, wt_dir: &Path) -> String {
+    git_cmd(git_exe, wt_dir, &["diff"])
+        .map(|o| o.stdout)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

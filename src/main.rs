@@ -66,6 +66,38 @@ enum Commands {
         #[arg(long)]
         handoff: Option<String>,
         #[arg(long)]
+        max_retries: Option<u32>,
+        #[arg(long)]
+        stop_on: Option<String>,
+        #[arg(long)]
+        no_continue_session: bool,
+        #[arg(long)]
+        no_model_start: bool,
+        #[arg(long)]
+        shutdown: bool,
+        #[arg(long)]
+        no_shutdown: bool,
+        #[arg(long, short = 'y', alias = "yes")]
+        non_interactive: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Resume {
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+        #[arg(long)]
+        run: Option<u32>,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        max_retries: Option<u32>,
+        #[arg(long)]
+        stop_on: Option<String>,
+        #[arg(long)]
+        no_continue_session: bool,
+        #[arg(long)]
         no_model_start: bool,
         #[arg(long)]
         shutdown: bool,
@@ -268,11 +300,52 @@ fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<u
     Ok(())
 }
 
+fn emit_run_result(result: Result<history::RunSummary, String>, json: bool) -> ExitCode {
+    match result {
+        Ok(summary) => {
+            if json {
+                match serde_json::to_string_pretty(&summary) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        let err_obj = serde_json::json!({
+                            "overall_status": "ERROR",
+                            "exit_code": history::EXIT_ERROR,
+                            "error": format!("Failed to serialize summary JSON: {e}"),
+                        });
+                        println!("{err_obj}");
+                        return ExitCode::from(history::EXIT_ERROR);
+                    }
+                }
+            }
+            ExitCode::from(summary.exit_code)
+        }
+        Err(err) => emit_json_or_stderr(&err, json),
+    }
+}
+
+fn emit_json_or_stderr(err: &str, json: bool) -> ExitCode {
+    if json {
+        let err_obj = serde_json::json!({
+            "overall_status": "ERROR",
+            "exit_code": history::EXIT_ERROR,
+            "error": err,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&err_obj).unwrap_or_else(|_| err_obj.to_string())
+        );
+    } else {
+        eprintln!("ERROR: {err}");
+    }
+    ExitCode::from(history::EXIT_ERROR)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_err_mode = matches!(
         &cli.command,
         Some(Commands::Run { json: true, .. })
+            | Some(Commands::Resume { json: true, .. })
             | Some(Commands::Jobs { json: true })
             | Some(Commands::Agents { json: true })
     );
@@ -284,12 +357,22 @@ fn main() -> ExitCode {
             job,
             branch,
             handoff,
+            max_retries,
+            stop_on,
+            no_continue_session,
             no_model_start,
             shutdown,
             no_shutdown,
             non_interactive,
             json,
         }) => {
+            let parsed_stop_on = match stop_on.as_deref() {
+                Some(raw) => match config::parse_stop_conditions(raw) {
+                    Ok(v) => Some(v),
+                    Err(e) => return emit_json_or_stderr(&e, json),
+                },
+                None => None,
+            };
             let effective_job = job.or(job_pos);
             let shutdown_override = if shutdown {
                 Some(true)
@@ -304,43 +387,59 @@ fn main() -> ExitCode {
                 job_override: effective_job.as_deref(),
                 branch_override: branch.as_deref(),
                 handoff_override: handoff.as_deref(),
+                max_retries_override: max_retries,
+                stop_on_override: parsed_stop_on.as_deref(),
+                no_continue_session,
                 no_model_start,
                 shutdown_override,
                 non_interactive,
                 json_output: json,
             };
-            match runner::run_job(&opts) {
-                Ok(summary) => {
-                    if json {
-                        match serde_json::to_string_pretty(&summary) {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                let err_obj = serde_json::json!({
-                                    "overall_status": "ERROR",
-                                    "exit_code": history::EXIT_ERROR,
-                                    "error": format!("Failed to serialize summary JSON: {e}"),
-                                });
-                                println!("{err_obj}");
-                                return ExitCode::from(history::EXIT_ERROR);
-                            }
-                        }
-                    }
-                    ExitCode::from(summary.exit_code)
-                }
-                Err(err) => {
-                    if json {
-                        let err_obj = serde_json::json!({
-                            "overall_status": "ERROR",
-                            "exit_code": history::EXIT_ERROR,
-                            "error": err,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&err_obj).unwrap_or_else(|_| err_obj.to_string()));
-                    } else {
-                        eprintln!("ERROR: {err}");
-                    }
-                    ExitCode::from(history::EXIT_ERROR)
-                }
-            }
+            emit_run_result(runner::run_job(&opts), json)
+        }
+        Some(Commands::Resume {
+            target,
+            run,
+            log_dir,
+            agent,
+            max_retries,
+            stop_on,
+            no_continue_session,
+            no_model_start,
+            shutdown,
+            no_shutdown,
+            non_interactive,
+            json,
+        }) => {
+            let parsed_stop_on = match stop_on.as_deref() {
+                Some(raw) => match config::parse_stop_conditions(raw) {
+                    Ok(v) => Some(v),
+                    Err(e) => return emit_json_or_stderr(&e, json),
+                },
+                None => None,
+            };
+            let shutdown_override = if shutdown {
+                Some(true)
+            } else if no_shutdown {
+                Some(false)
+            } else {
+                None
+            };
+            let opts = runner::ResumeOptions {
+                config_override: cli.config.as_deref(),
+                target: target.as_deref(),
+                run_number: run,
+                log_dir_override: log_dir.as_deref(),
+                agent_override: agent.as_deref(),
+                max_retries_override: max_retries,
+                stop_on_override: parsed_stop_on.as_deref(),
+                no_continue_session,
+                no_model_start,
+                shutdown_override,
+                non_interactive,
+                json_output: json,
+            };
+            emit_run_result(runner::resume_job(&opts), json)
         }
         other => {
             let result = match other {
@@ -359,7 +458,7 @@ fn main() -> ExitCode {
                 Some(Commands::Config { action }) => {
                     handle_config_cli(cli.config.as_deref(), action)
                 }
-                Some(Commands::Run { .. }) => unreachable!(),
+                Some(Commands::Run { .. }) | Some(Commands::Resume { .. }) => unreachable!(),
                 None => shell::run_shell(cli.config.as_deref()),
             };
 
@@ -367,12 +466,7 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     if json_err_mode {
-                        let err_obj = serde_json::json!({
-                            "overall_status": "ERROR",
-                            "exit_code": history::EXIT_ERROR,
-                            "error": err,
-                        });
-                        println!("{}", serde_json::to_string_pretty(&err_obj).unwrap_or_else(|_| err_obj.to_string()));
+                        let _ = emit_json_or_stderr(&err, true);
                     } else {
                         eprintln!("ERROR: {err}");
                     }
