@@ -1,0 +1,268 @@
+use crate::git::{strip_win_prefix, WorktreeSnapshot};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+// --- bounds and status audit ---
+
+#[derive(Debug, Clone)]
+pub struct TaskAudit {
+    pub secure: bool,
+    pub worker_status: String,
+    pub last_message: String,
+    pub out_of_bounds_files: Vec<String>,
+    pub out_of_repo_refs: Vec<String>,
+    pub branch_tampered: bool,
+    pub head_tampered: bool,
+    pub changed_files: Vec<String>,
+}
+
+fn is_within_bound(file_rel: &str, bound: &str) -> bool {
+    let f = file_rel.replace('\\', "/").to_ascii_lowercase();
+    let b = bound.replace('\\', "/").to_ascii_lowercase();
+    if b == "." {
+        return true;
+    }
+    let b_trimmed = b.trim_end_matches('/');
+    f == b_trimmed || f.starts_with(&format!("{b_trimmed}/"))
+}
+
+fn normalize_win_path_str(raw: &str) -> String {
+    raw.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_windows_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn extract_win_paths(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let prev_ok = i == 0
+                || matches!(bytes[i - 1], b' ' | b'"' | b'\'' | b'(' | b'=' | b',' | b';' | b'\n' | b'\r' | b'\t');
+            if prev_ok {
+                let mut end = i + 3;
+                while end < bytes.len()
+                    && !matches!(bytes[end], b'"' | b'\'' | b'\n' | b'\r' | b'\t' | b')' | b',' | b';')
+                {
+                    end += 1;
+                }
+                if let Ok(slice) = std::str::from_utf8(&bytes[i..end]) {
+                    let trimmed = slice.trim();
+                    if is_windows_abs_path(trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn collect_tool_paths(val: &Value, allowed_roots: &[String], found: &mut BTreeSet<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "path" | "file_path" | "target" | "filePath" | "cwd") {
+                    if let Some(s) = v.as_str() {
+                        if is_windows_abs_path(s) {
+                            let norm = normalize_win_path_str(s);
+                            let inside = allowed_roots
+                                .iter()
+                                .any(|r| norm == *r || norm.starts_with(&format!("{r}\\")));
+                            if !inside {
+                                found.insert(s.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    collect_tool_paths(v, allowed_roots, found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_tool_paths(item, allowed_roots, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_text_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn parse_worker_status(text: &str) -> String {
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("STATUS:") {
+            let token = rest
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if matches!(token.as_str(), "PASS" | "FAIL" | "BLOCKED") {
+                return token;
+            }
+        }
+        if trimmed.starts_with("BLOCKED:") {
+            return "BLOCKED".to_string();
+        }
+    }
+    "UNKNOWN".to_string()
+}
+
+pub fn scan_events(
+    events_jsonl: &Path,
+    worktree_dir: &Path,
+    project_dir: &Path,
+    task_log_dir: &Path,
+) -> (String, String, Vec<String>) {
+    let raw = std::fs::read_to_string(events_jsonl).unwrap_or_default();
+    let mut allowed_roots = vec![
+        normalize_win_path_str(&strip_win_prefix(worktree_dir).to_string_lossy()),
+        normalize_win_path_str(&strip_win_prefix(project_dir).to_string_lossy()),
+        normalize_win_path_str(&strip_win_prefix(task_log_dir).to_string_lossy()),
+    ];
+    if let Ok(tmp) = std::env::var("TEMP") {
+        allowed_roots.push(normalize_win_path_str(&tmp));
+    }
+
+    let mut out_of_repo = BTreeSet::new();
+    let mut last_message = String::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if event_type.contains("tool") {
+            collect_tool_paths(&val, &allowed_roots, &mut out_of_repo);
+            if let Some(cmd_str) = val
+                .pointer("/args/command")
+                .or_else(|| val.pointer("/input/command"))
+                .and_then(Value::as_str)
+            {
+                let mut refs = Vec::new();
+                extract_win_paths(cmd_str, &mut refs);
+                for r in refs {
+                    let norm = normalize_win_path_str(&r);
+                    let inside = allowed_roots
+                        .iter()
+                        .any(|root| norm == *root || norm.starts_with(&format!("{root}\\")));
+                    if !inside {
+                        out_of_repo.insert(r);
+                    }
+                }
+            }
+        }
+
+        let role = val
+            .pointer("/message/role")
+            .or_else(|| val.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if role == "assistant" {
+            if let Some(content) = val.pointer("/message/content").or_else(|| val.get("content")) {
+                if let Some(text) = extract_text_from_value(content) {
+                    if !text.trim().is_empty() {
+                        last_message = text;
+                    }
+                }
+            }
+        }
+    }
+
+    if last_message.is_empty() && !raw.trim().is_empty() {
+        last_message = raw
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let worker_status = parse_worker_status(&last_message);
+    (worker_status, last_message, out_of_repo.into_iter().collect())
+}
+
+pub fn audit_task(
+    before: &WorktreeSnapshot,
+    after: &WorktreeSnapshot,
+    write_bounds: &[String],
+    events_jsonl: &Path,
+    worktree_dir: &Path,
+    project_dir: &Path,
+    task_log_dir: &Path,
+) -> TaskAudit {
+    let before_set: BTreeSet<&str> = before.changed_files.iter().map(String::as_str).collect();
+    let new_or_modified: Vec<String> = after
+        .changed_files
+        .iter()
+        .filter(|f| !before_set.contains(f.as_str()))
+        .cloned()
+        .collect();
+
+    let out_of_bounds_files: Vec<String> = new_or_modified
+        .iter()
+        .filter(|f| !write_bounds.iter().any(|b| is_within_bound(f, b)))
+        .cloned()
+        .collect();
+
+    let branch_tampered = after.branch != before.branch;
+    let head_tampered = after.head_sha != before.head_sha;
+
+    let (worker_status, last_message, out_of_repo_refs) =
+        scan_events(events_jsonl, worktree_dir, project_dir, task_log_dir);
+
+    let secure = out_of_bounds_files.is_empty()
+        && out_of_repo_refs.is_empty()
+        && !branch_tampered
+        && !head_tampered;
+
+    TaskAudit {
+        secure,
+        worker_status,
+        last_message,
+        out_of_bounds_files,
+        out_of_repo_refs,
+        branch_tampered,
+        head_tampered,
+        changed_files: after.changed_files.clone(),
+    }
+}
