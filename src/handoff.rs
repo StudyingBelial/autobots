@@ -1,6 +1,7 @@
 use crate::audit::TaskAudit;
 use crate::config::DependencyMode;
 use crate::git::strip_win_prefix;
+use crate::history::{compute_overall_status, write_run_summary, RunSummary, TaskSummary};
 use crate::sandbox::RunResult;
 use chrono::Local;
 use std::fs;
@@ -280,5 +281,50 @@ pub fn write_handoff(
         .map_err(|e| format!("Failed to write handoff {}: {e}", primary_path.display()))?;
     fs::write(&log_copy_path, &md)
         .map_err(|e| format!("Failed to write handoff copy {}: {e}", log_copy_path.display()))?;
+
+    let summary_tasks: Vec<TaskSummary> = report
+        .tasks
+        .iter()
+        .map(|t| TaskSummary {
+            name: t.name.clone(),
+            process: fmt_exit(&t.run_result),
+            process_ok: t.run_result.success(),
+            worker_status: t.audit.worker_status.clone(),
+            security: if t.audit.secure {
+                "SECURE".to_string()
+            } else {
+                "UNSECURE".to_string()
+            },
+            test_result: t
+                .test_result
+                .as_ref()
+                .map(fmt_exit)
+                .unwrap_or_else(|| "skipped".to_string()),
+            branch: t.branch.clone(),
+        })
+        .collect();
+
+    let summary = RunSummary {
+        job_name: report.job_name.clone(),
+        run_number: report.run_number,
+        timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        agent_name: report.agent_name.clone(),
+        model_name: report.model_name.clone(),
+        overall_status: compute_overall_status(
+            setup_failed,
+            task_failures,
+            test_failures,
+            overall_security,
+        ),
+        security: overall_security.to_string(),
+        task_failures,
+        test_failures,
+        setup_failed,
+        log_dir: strip_win_prefix(&report.run_log_dir).to_string_lossy().to_string(),
+        handoff_path: strip_win_prefix(&primary_path).to_string_lossy().to_string(),
+        tasks: summary_tasks,
+    };
+    let _ = write_run_summary(run_log_dir, &summary);
+
     Ok((primary_path, log_copy_path))
 }

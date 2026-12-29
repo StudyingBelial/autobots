@@ -12,6 +12,8 @@ pub struct JobManifest {
     #[serde(default)]
     pub base_branch: Option<String>,
     #[serde(default)]
+    pub handoff_dir: Option<String>,
+    #[serde(default)]
     pub setup_cmd: Option<String>,
     #[serde(default)]
     pub test_cmd: Option<String>,
@@ -46,8 +48,10 @@ pub struct ValidatedTask {
 #[derive(Debug, Clone)]
 pub struct LoadedJob {
     pub name: String,
+    pub job_dir: PathBuf,
     pub project_dir: PathBuf,
     pub base_branch: Option<String>,
+    pub handoff_dir: Option<String>,
     pub setup_cmd: Option<String>,
     pub test_cmd: Option<String>,
     pub task_timeout_secs: Option<u64>,
@@ -94,6 +98,23 @@ pub fn normalize_bound(raw: &str) -> Result<String, String> {
     Ok(clean.to_string())
 }
 
+pub fn list_jobs(jobs_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = fs::read_dir(jobs_dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("job.json").is_file() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 pub fn resolve_job_dir(input: &str, jobs_dir: &Path) -> Result<PathBuf, String> {
     let cleaned = input.trim().trim_matches('"');
     if cleaned.is_empty() {
@@ -101,7 +122,21 @@ pub fn resolve_job_dir(input: &str, jobs_dir: &Path) -> Result<PathBuf, String> 
     }
     let as_path = Path::new(cleaned);
     let candidate = if as_path.is_absolute() || cleaned.contains('/') || cleaned.contains('\\') {
-        as_path.to_path_buf()
+        if as_path.is_file() {
+            let file_name = as_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !file_name.eq_ignore_ascii_case("job.json") {
+                return Err(format!(
+                    "Expected a job directory or job.json file path, got: {}",
+                    as_path.display()
+                ));
+            }
+            as_path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| format!("Invalid job file path: {}", as_path.display()))?
+        } else {
+            as_path.to_path_buf()
+        }
     } else {
         jobs_dir.join(cleaned)
     };
@@ -228,8 +263,10 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
 
     Ok(LoadedJob {
         name,
+        job_dir: job_dir.to_path_buf(),
         project_dir,
         base_branch: manifest.base_branch.filter(|s| !s.trim().is_empty()),
+        handoff_dir: manifest.handoff_dir.filter(|s| !s.trim().is_empty()),
         setup_cmd: manifest.setup_cmd.filter(|s| !s.trim().is_empty()),
         test_cmd: manifest.test_cmd.filter(|s| !s.trim().is_empty()),
         task_timeout_secs: manifest.task_timeout_secs.filter(|t| *t > 0),

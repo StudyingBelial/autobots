@@ -32,31 +32,7 @@ pub fn strip_win_prefix(path: &Path) -> PathBuf {
     }
 }
 
-// --- preconditions and sandbox root ---
-
-pub fn verify_sandbox_root(project_dir: &Path, root_sandbox_dir: &str) -> Result<(), String> {
-    let raw = root_sandbox_dir.trim();
-    if raw.is_empty() {
-        return Ok(());
-    }
-    let root = Path::new(raw)
-        .canonicalize()
-        .map_err(|e| format!("Configured root_sandbox_dir '{}' does not exist: {e}", raw))?;
-    let project = project_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize project dir {}: {e}", project_dir.display()))?;
-    let root_norm = strip_win_prefix(&root).to_string_lossy().to_ascii_lowercase();
-    let proj_norm = strip_win_prefix(&project).to_string_lossy().to_ascii_lowercase();
-    if proj_norm == root_norm || proj_norm.starts_with(&format!("{root_norm}\\")) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Project directory {} is outside configured root_sandbox_dir {}.",
-            strip_win_prefix(&project).display(),
-            strip_win_prefix(&root).display()
-        ))
-    }
-}
+// --- preconditions ---
 
 pub fn verify_clean_repo(git_exe: &Path, project_dir: &Path) -> Result<String, String> {
     let inside = git_cmd(git_exe, project_dir, &["rev-parse", "--is-inside-work-tree"])?;

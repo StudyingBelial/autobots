@@ -136,6 +136,122 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn packaged_skills_dir() -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        let p = cwd.join("skills");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for ancestor in dir.ancestors().take(4) {
+                let p = ancestor.join("skills");
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn copy_dir_missing(src: &Path, dst: &Path, overwrite: bool) -> Result<usize, String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
+    let mut copied = 0;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copied += copy_dir_missing(&src_path, &dst_path, overwrite)?;
+        } else if overwrite || !dst_path.exists() {
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "Failed to copy {} to {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+pub fn sync_packaged_skills(target_dir: &Path, overwrite: bool) -> Result<usize, String> {
+    let Some(src_root) = packaged_skills_dir() else {
+        return Ok(0);
+    };
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Failed to create skills directory {}: {e}", target_dir.display()))?;
+    let mut synced = 0;
+    let entries = fs::read_dir(&src_root)
+        .map_err(|e| format!("Failed to read skills directory {}: {e}", src_root.display()))?;
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        let dst_path = target_dir.join(entry.file_name());
+        if src_path.is_dir() {
+            let count = copy_dir_missing(&src_path, &dst_path, overwrite)?;
+            if count > 0 {
+                println!(
+                    "  Synced skills folder: {} -> {} ({} file(s))",
+                    entry.file_name().to_string_lossy(),
+                    dst_path.display(),
+                    count
+                );
+                synced += count;
+            }
+        } else if overwrite || !dst_path.exists() {
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "Failed to copy {} to {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            println!(
+                "  Synced skill: {} -> {}",
+                entry.file_name().to_string_lossy(),
+                dst_path.display()
+            );
+            synced += 1;
+        }
+    }
+    Ok(synced)
+}
+
+pub fn list_agents_multi(base_dir: &Path, extra_dirs: &[String]) -> Vec<AgentInfo> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for agent in list_agents(base_dir) {
+        seen.insert(agent.name.to_ascii_lowercase());
+        out.push(agent);
+    }
+
+    for raw in extra_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = Path::new(trimmed);
+        if !dir.is_dir() {
+            continue;
+        }
+        for agent in list_agents(dir) {
+            if seen.insert(agent.name.to_ascii_lowercase()) {
+                out.push(agent);
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 pub fn sync_packaged_agents(target_dir: &Path, overwrite: bool) -> Result<usize, String> {
     let Some(src_root) = packaged_agents_dir() else {
         return Ok(0);

@@ -1,12 +1,15 @@
 use crate::agents;
 use crate::config::{
-    default_agent_profiles, default_base_dir, load_config, resolve_config_path, save_config,
-    sync_pi_models_json, Config, DependencyMode,
+    add_extra_agents_dir, default_agent_profiles, default_base_dir, derive_health_url,
+    load_config, normalize_base_url, resolve_config_path, save_config, sync_pi_models_json,
+    Config, DependencyMode,
 };
 use crate::deps;
+use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::process::Command;
 
 // --- prompts ---
 
@@ -27,26 +30,45 @@ fn read_default(prompt: &str, default_val: &str) -> String {
     }
 }
 
-fn normalize_base_url(raw: &str) -> String {
-    let mut v = raw.trim().trim_matches('"').trim_end_matches('/').to_string();
-    if v.is_empty() {
-        return "http://127.0.0.1:8080/v1".to_string();
-    }
-    if !v.starts_with("http://") && !v.starts_with("https://") {
-        v = format!("http://{v}");
-    }
-    if !v.ends_with("/v1") && v.matches('/').count() == 2 {
-        v.push_str("/v1");
-    }
-    v
-}
+// --- path registration ---
 
-fn derive_health_url(base_url: &str) -> String {
-    let Some((scheme, rest)) = base_url.split_once("://") else {
-        return String::new();
+fn ensure_user_path_entry() {
+    let Ok(exe) = env::current_exe() else {
+        return;
     };
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    format!("{scheme}://{host_port}/health")
+    let Some(exe_dir) = exe.parent() else {
+        return;
+    };
+    let dir_str = exe_dir.to_string_lossy().to_string();
+    let escaped = dir_str.replace('\'', "''");
+    let script = format!(
+        "$dir = '{escaped}'.TrimEnd('\\'); \
+         $current = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         if ($null -eq $current) {{ $current = '' }}; \
+         $parts = $current -split ';' | ForEach-Object {{ $_.Trim().TrimEnd('\\') }} | Where-Object {{ $_ -ne '' }}; \
+         if ($parts -notcontains $dir) {{ \
+             $newPath = if ($current.Trim() -eq '') {{ $dir }} else {{ $current.TrimEnd(';') + ';' + $dir }}; \
+             [Environment]::SetEnvironmentVariable('Path', $newPath, 'User'); \
+             Write-Output 'ADDED' \
+         }} else {{ \
+             Write-Output 'EXISTS' \
+         }}"
+    );
+
+    if let Ok(out) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+    {
+        if out.status.success() {
+            let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if status == "ADDED" {
+                println!("Added to user PATH: {dir_str}");
+                println!("Open a new terminal to run `automationjob` from anywhere.");
+            } else if status == "EXISTS" {
+                println!("Already on user PATH: {dir_str}");
+            }
+        }
+    }
 }
 
 // --- setup flow ---
@@ -99,65 +121,62 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
     let model_base_url = normalize_base_url(&base_url_input);
     let model_health_url = derive_health_url(&model_base_url);
 
-    let root_sandbox_dir = read_default(
-        "4) Root sandbox directory (empty for none)",
-        existing
+    let extra_agent_input = read_default("4) Additional agents directory (empty to skip)", "");
+
+    let base_agents_dir = base_dir.join("agents").to_string_lossy().to_string();
+    let agents_dir = existing
+        .as_ref()
+        .map(|c| c.agents_dir.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(base_agents_dir);
+    let skills_dir = existing
+        .as_ref()
+        .map(|c| c.skills_dir.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| base_dir.join("skills").to_string_lossy().to_string());
+    let jobs_dir = existing
+        .as_ref()
+        .map(|c| c.jobs_dir.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| base_dir.join("jobs").to_string_lossy().to_string());
+    let logs_dir = existing
+        .as_ref()
+        .map(|c| c.logs_dir.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| base_dir.join("logs").to_string_lossy().to_string());
+
+    let mut cfg = Config {
+        model_provider: existing
             .as_ref()
-            .map(|c| c.root_sandbox_dir.as_str())
-            .unwrap_or(""),
-    );
-
-    let handoff_dir = read_default(
-        "5) Handoff directory (empty = <project_dir>\\hand off)",
-        existing
-            .as_ref()
-            .map(|c| c.handoff_dir.as_str())
-            .unwrap_or(""),
-    );
-
-    let base_branch = read_default(
-        "6) Default base branch",
-        existing
-            .as_ref()
-            .map(|c| c.base_branch.as_str())
-            .unwrap_or("main"),
-    );
-    let base_branch = if base_branch.trim().is_empty() {
-        "main".to_string()
-    } else {
-        base_branch
-    };
-
-    let default_jobs = base_dir.join("jobs").to_string_lossy().to_string();
-    let jobs_dir = read_default(
-        "7) Jobs directory",
-        existing
-            .as_ref()
-            .map(|c| c.jobs_dir.as_str())
-            .unwrap_or(&default_jobs),
-    );
-
-    let agents_dir = base_dir.join("agents").to_string_lossy().to_string();
-    let logs_dir = base_dir.join("logs").to_string_lossy().to_string();
-
-    let cfg = Config {
-        model_provider: "local".to_string(),
+            .map(|c| c.model_provider.clone())
+            .unwrap_or_else(|| "local".to_string()),
         model_name,
-        model_api: "openai-completions".to_string(),
+        model_api: existing
+            .as_ref()
+            .map(|c| c.model_api.clone())
+            .unwrap_or_else(|| "openai-completions".to_string()),
         model_base_url,
         model_health_url,
-        model_api_key: "local".to_string(),
+        model_api_key: existing
+            .as_ref()
+            .map(|c| c.model_api_key.clone())
+            .unwrap_or_else(|| "local".to_string()),
         model_load_bat,
         model_start_timeout: existing.as_ref().map(|c| c.model_start_timeout).unwrap_or(180),
         task_timeout_secs: existing.as_ref().map(|c| c.task_timeout_secs).unwrap_or(600),
-        root_sandbox_dir,
-        handoff_dir,
-        base_branch,
+        root_sandbox_dir: String::new(),
+        handoff_dir: String::new(),
+        base_branch: String::new(),
         dependency_mode: existing
             .as_ref()
             .map(|c| c.dependency_mode)
             .unwrap_or(DependencyMode::Separate),
         agents_dir: agents_dir.clone(),
+        extra_agents_dirs: existing
+            .as_ref()
+            .map(|c| c.extra_agents_dirs.clone())
+            .unwrap_or_default(),
+        skills_dir: skills_dir.clone(),
         base_dir: base_dir.to_string_lossy().to_string(),
         jobs_dir: jobs_dir.clone(),
         logs_dir: logs_dir.clone(),
@@ -166,20 +185,42 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .unwrap_or_else(default_agent_profiles),
     };
 
-    for dir in [&base_dir, Path::new(&agents_dir), Path::new(&jobs_dir), Path::new(&logs_dir)] {
+    if !extra_agent_input.trim().is_empty() {
+        let added = add_extra_agents_dir(&mut cfg, &extra_agent_input)?;
+        println!("Added extra agents directory: {added}");
+    }
+
+    for dir in [
+        &base_dir,
+        Path::new(&agents_dir),
+        Path::new(&skills_dir),
+        Path::new(&jobs_dir),
+        Path::new(&logs_dir),
+    ] {
         fs::create_dir_all(dir)
             .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     }
 
     save_config(&cfg_path, &cfg)?;
     sync_pi_models_json(&cfg)?;
+
     println!("\nSyncing packaged agents into {}", agents_dir);
     let _ = agents::sync_packaged_agents(Path::new(&agents_dir), false)?;
+
+    println!("Syncing packaged skills into {}", skills_dir);
+    let _ = agents::sync_packaged_skills(Path::new(&skills_dir), false)?;
+
+    ensure_user_path_entry();
 
     println!("\n=== SETUP COMPLETE ===");
     println!("Config:   {}", cfg_path.display());
     println!("Agents:   {}", agents_dir);
+    if !cfg.extra_agents_dirs.is_empty() {
+        println!("Extra:    {}", cfg.extra_agents_dirs.join("; "));
+    }
+    println!("Skills:   {}", skills_dir);
     println!("Jobs:     {}", jobs_dir);
     println!("Logs:     {}", logs_dir);
+    println!("Tip:      Run `automationjob` to open the terminal shell, or `/config` to change settings later.");
     Ok(())
 }

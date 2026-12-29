@@ -27,11 +27,46 @@ fn prompt_line(label: &str) -> String {
     s.trim().to_string()
 }
 
-fn select_agent(agents_dir: &Path, override_name: Option<&str>) -> Result<AgentInfo, String> {
-    let mut list = agents::list_agents(agents_dir);
+fn prompt_line_default(label: &str, default_val: &str) -> String {
+    if default_val.is_empty() {
+        print!("{label}: ");
+    } else {
+        print!("{label} [{default_val}]: ");
+    }
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    let _ = io::stdin().read_line(&mut s);
+    let trimmed = s.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        default_val.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn prompt_yes_no(label: &str, default_yes: bool) -> bool {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    print!("{label} {hint}: ");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    let _ = io::stdin().read_line(&mut s);
+    match s.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        "" => default_yes,
+        _ => default_yes,
+    }
+}
+
+fn select_agent(
+    agents_dir: &Path,
+    extra_agents_dirs: &[String],
+    override_name: Option<&str>,
+) -> Result<AgentInfo, String> {
+    let mut list = agents::list_agents_multi(agents_dir, extra_agents_dirs);
     if list.is_empty() {
         let _ = agents::sync_packaged_agents(agents_dir, false)?;
-        list = agents::list_agents(agents_dir);
+        list = agents::list_agents_multi(agents_dir, extra_agents_dirs);
     }
     if list.is_empty() {
         return Err(format!("No agents found in {}", agents_dir.display()));
@@ -58,14 +93,91 @@ fn select_agent(agents_dir: &Path, override_name: Option<&str>) -> Result<AgentI
     Ok(list.remove(num - 1))
 }
 
-// --- model init ---
+// --- model init and health ---
+
+fn probe_endpoint(url: &str) -> (bool, Option<String>, u128) {
+    let start = Instant::now();
+    let out = Command::new("curl.exe")
+        .args(["-sS", "-o", "NUL", "-w", "%{http_code}", "--max-time", "3", url])
+        .output();
+    let elapsed = start.elapsed().as_millis();
+    match out {
+        Ok(o) => {
+            let code = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let http_ok = code.starts_with('2') || code.starts_with('3');
+            let status_code = if code.is_empty() || code == "000" {
+                None
+            } else {
+                Some(code)
+            };
+            (o.status.success() && http_ok, status_code, elapsed)
+        }
+        Err(_) => (false, None, elapsed),
+    }
+}
 
 fn probe_health(url: &str) -> bool {
-    Command::new("curl.exe")
-        .args(["-fsS", "--max-time", "2", url])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    probe_endpoint(url).0
+}
+
+pub fn check_model_health(cfg: &Config) -> Result<(), String> {
+    let model = if cfg.model_name.trim().is_empty() {
+        "(unset)"
+    } else {
+        cfg.model_name.trim()
+    };
+    println!("Model:     {model}");
+    println!("Base URL:  {}", cfg.model_base_url);
+
+    let health_url = cfg.model_health_url.trim();
+    if !health_url.is_empty() {
+        let (ok, code, ms) = probe_endpoint(health_url);
+        if ok {
+            println!(
+                "Health:    OK (HTTP {}, {}ms) -> {}",
+                code.unwrap_or_else(|| "200".to_string()),
+                ms,
+                health_url
+            );
+            return Ok(());
+        }
+        match code {
+            Some(c) => println!("Health:    HTTP {c} ({ms}ms) -> {health_url}"),
+            None => println!("Health:    UNREACHABLE ({ms}ms) -> {health_url}"),
+        }
+    }
+
+    let models_url = format!("{}/models", cfg.model_base_url.trim_end_matches('/'));
+    let (ok, code, ms) = probe_endpoint(&models_url);
+    if ok {
+        println!(
+            "Models:    OK (HTTP {}, {}ms) -> {}",
+            code.unwrap_or_else(|| "200".to_string()),
+            ms,
+            models_url
+        );
+        return Ok(());
+    }
+    match code {
+        Some(c) => println!("Models:    HTTP {c} ({ms}ms) -> {models_url}"),
+        None => println!("Models:    UNREACHABLE ({ms}ms) -> {models_url}"),
+    }
+
+    Err("Model server is not reachable.".to_string())
+}
+
+fn schedule_shutdown(delay_secs: u64) {
+    let status = Command::new("shutdown")
+        .args(["/s", "/t", &delay_secs.to_string()])
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("System shutdown scheduled in {delay_secs}s. Cancel with: shutdown /a");
+        }
+        _ => {
+            eprintln!("WARNING: Failed to schedule system shutdown.");
+        }
+    }
 }
 
 fn ensure_model_ready(cfg: &Config, skip: bool) -> Result<String, String> {
@@ -156,7 +268,10 @@ pub fn run_job(
     config_override: Option<&Path>,
     agent_override: Option<&str>,
     job_override: Option<&str>,
+    branch_override: Option<&str>,
+    handoff_override: Option<&str>,
     no_model_start: bool,
+    shutdown_override: Option<bool>,
 ) -> Result<(), String> {
     let tc = deps::ensure_dependencies(false)?;
     let cfg_path = resolve_config_path(config_override)?;
@@ -164,20 +279,48 @@ pub fn run_job(
     sync_pi_models_json(&cfg)?;
 
     let model_status = ensure_model_ready(&cfg, no_model_start)?;
-    let agent = select_agent(Path::new(&cfg.agents_dir), agent_override)?;
+    let agent = select_agent(
+        Path::new(&cfg.agents_dir),
+        &cfg.extra_agents_dirs,
+        agent_override,
+    )?;
     let profile = agents::resolve_profile(&cfg, &agent);
 
     let job_input = match job_override {
-        Some(j) => j.to_string(),
-        None => prompt_line("\nEnter job name or full folder path"),
+        Some(j) if !j.trim().is_empty() => j.to_string(),
+        _ => prompt_line("\nEnter job name (in jobs dir) or full job folder / job.json path"),
     };
     let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
     let loaded = job::load_job(&job_dir)?;
 
-    git::verify_sandbox_root(&loaded.project_dir, &cfg.root_sandbox_dir)?;
     let _current_branch = git::verify_clean_repo(&tc.git, &loaded.project_dir)?;
 
-    let base_branch = effective_base_branch(&cfg, loaded.base_branch.as_deref());
+    let branch_input = match (branch_override, loaded.base_branch.as_deref()) {
+        (Some(b), _) if !b.trim().is_empty() => Some(b.to_string()),
+        (_, Some(b)) if !b.trim().is_empty() => Some(b.to_string()),
+        _ => Some(prompt_line_default("Base branch", "main")),
+    };
+    let base_branch = effective_base_branch(loaded.base_branch.as_deref(), branch_input.as_deref());
+
+    let default_handoff = loaded.job_dir.join("hand off");
+    let handoff_input = match (handoff_override, loaded.handoff_dir.as_deref()) {
+        (Some(h), _) if !h.trim().is_empty() => Some(h.to_string()),
+        (_, Some(h)) if !h.trim().is_empty() => Some(h.to_string()),
+        _ => {
+            let val = prompt_line_default(
+                "Handoff directory (empty = job folder)",
+                &default_handoff.to_string_lossy(),
+            );
+            Some(val)
+        }
+    };
+    let handoff_dir = effective_handoff_dir(&loaded.job_dir, handoff_input.as_deref());
+
+    let shutdown_after = match shutdown_override {
+        Some(v) => v,
+        None => prompt_yes_no("Shut down system in 300s after job completes?", false),
+    };
+
     let dep_mode = loaded.dependency_mode.unwrap_or(cfg.dependency_mode);
     let task_timeout = Duration::from_secs(loaded.task_timeout_secs.unwrap_or(cfg.task_timeout_secs));
     let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
@@ -197,6 +340,7 @@ pub fn run_job(
     println!("Agent:        {}", agent.name);
     println!("Base branch:  {}", base_branch);
     println!("Job branch:   {}", job_branch);
+    println!("Handoff dir:  {}", git::strip_win_prefix(&handoff_dir).display());
     println!("Dep mode:     {:?}", dep_mode);
     println!("Tasks:        {}", loaded.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" -> "));
 
@@ -324,7 +468,6 @@ pub fn run_job(
         }
     }
 
-    let handoff_dir = effective_handoff_dir(&cfg, &loaded.project_dir);
     let report = HandoffReport {
         job_name: loaded.name.clone(),
         run_number,
@@ -333,7 +476,7 @@ pub fn run_job(
         model_base_url: cfg.model_base_url,
         model_status,
         project_dir: loaded.project_dir,
-        root_sandbox_dir: cfg.root_sandbox_dir,
+        root_sandbox_dir: String::new(),
         base_branch,
         job_branch,
         dependency_mode: dep_mode,
@@ -347,5 +490,9 @@ pub fn run_job(
     println!("\n=== JOB FINISHED ===");
     println!("Handoff:      {}", git::strip_win_prefix(&handoff_path).display());
     println!("Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
+
+    if shutdown_after {
+        schedule_shutdown(300);
+    }
     Ok(())
 }
