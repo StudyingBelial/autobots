@@ -580,7 +580,8 @@ pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Opt
                     "serverInfo": {
                         "name": "automationjob",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": "Cold-orchestrate isolated local Pi jobs without polling. Loop: automationjob_validate_job -> automationjob_run_job(detach=true) -> end turn -> automationjob_status / automationjob_get_handoff on wake. Never merge UNSECURE branches. See skill `automationjob-orchestration` for full spec, handoff, and inspection workflows."
                 }
             }))
         }
@@ -667,6 +668,10 @@ mod tests {
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init["result"]["serverInfo"]["name"], "automationjob");
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("automationjob-orchestration"));
 
         let notif = handle_jsonrpc_message(
             None,

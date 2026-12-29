@@ -162,6 +162,10 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .map(|c| c.model_api_key.clone())
             .unwrap_or_else(|| "local".to_string()),
         model_load_bat,
+        model_unload_cmd: existing
+            .as_ref()
+            .map(|c| c.model_unload_cmd.clone())
+            .unwrap_or_default(),
         model_start_timeout: existing.as_ref().map(|c| c.model_start_timeout).unwrap_or(180),
         task_timeout_secs: existing.as_ref().map(|c| c.task_timeout_secs).unwrap_or(600),
         max_retries: existing.as_ref().map(|c| c.max_retries).unwrap_or(0),
@@ -177,6 +181,10 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .as_ref()
             .map(|c| c.handoff_dir.clone())
             .unwrap_or_default(),
+        handoff_include_patch: existing
+            .as_ref()
+            .map(|c| c.handoff_include_patch)
+            .unwrap_or(false),
         base_branch: existing
             .as_ref()
             .map(|c| c.base_branch.clone())

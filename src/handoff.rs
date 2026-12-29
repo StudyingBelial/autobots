@@ -48,6 +48,8 @@ pub struct TaskRecord {
     pub test_result_label: Option<String>,
     pub process_label: Option<String>,
     pub diff_stat: String,
+    pub diff_patch: String,
+    pub commit_diff: String,
 }
 
 pub struct HandoffReport {
@@ -70,6 +72,7 @@ pub struct HandoffReport {
     pub run_log_dir: PathBuf,
     pub setup_stage: Option<StageRecord>,
     pub tasks: Vec<TaskRecord>,
+    pub extra_secrets: Vec<String>,
 }
 
 // --- compact machine-readable handoff ---
@@ -267,7 +270,7 @@ fn build_compact_handoff(
                 failing_tests.push(CompactFailingTest {
                     task: task.name.clone(),
                     result: fmt_exit(tr),
-                    excerpt: combined,
+                    excerpt: crate::redact::redact_secrets(&combined, &report.extra_secrets),
                 });
             }
         }
@@ -685,6 +688,28 @@ pub fn write_handoff(
             md.push_str(task.diff_stat.trim());
             md.push_str("\n```\n");
         }
+        if !task.commit_diff.trim().is_empty() {
+            let patch_excerpt: String = task
+                .commit_diff
+                .lines()
+                .take(300)
+                .collect::<Vec<_>>()
+                .join("\n");
+            md.push_str("\n### Commit diff (HEAD changed)\n\n```diff\n");
+            md.push_str(patch_excerpt.trim());
+            md.push_str("\n```\n");
+        }
+        if !task.diff_patch.trim().is_empty() {
+            let patch_excerpt: String = task
+                .diff_patch
+                .lines()
+                .take(300)
+                .collect::<Vec<_>>()
+                .join("\n");
+            md.push_str("\n### Diff patch\n\n```diff\n");
+            md.push_str(patch_excerpt.trim());
+            md.push_str("\n```\n");
+        }
 
         let agent_tail = tail_lines(&task.audit.last_message, 30);
         if !agent_tail.is_empty() {
@@ -716,6 +741,7 @@ pub fn write_handoff(
         }
     }
 
+    let md = crate::redact::redact_secrets(&md, &report.extra_secrets);
     let primary_path = handoff_dir.join(&file_name);
     let log_copy_path = log_handoff_dir.join(&file_name);
     fs::write(&primary_path, &md)
@@ -873,6 +899,7 @@ mod tests {
             run_log_dir: run_log_dir.clone(),
             setup_stage: None,
             tasks: Vec::new(),
+            extra_secrets: Vec::new(),
         };
 
         let res = write_handoff(&handoff_dir, &run_log_dir, &report);
@@ -938,6 +965,8 @@ mod tests {
             test_result_label: Some("skipped".to_string()),
             process_label: Some("exit 0 (3s)".to_string()),
             diff_stat: String::new(),
+            diff_patch: String::new(),
+            commit_diff: String::new(),
         };
 
         let retried_task = TaskRecord {
@@ -1041,6 +1070,8 @@ mod tests {
             test_result_label: None,
             process_label: None,
             diff_stat: "src/main.rs | 2 +-".to_string(),
+            diff_patch: String::new(),
+            commit_diff: String::new(),
         };
 
         let report = HandoffReport {
@@ -1063,6 +1094,7 @@ mod tests {
             run_log_dir: run_log_dir.clone(),
             setup_stage: None,
             tasks: vec![reused_task, retried_task],
+            extra_secrets: Vec::new(),
         };
 
         let (md_path, _copy, summary) = write_handoff(&handoff_dir, &run_log_dir, &report).unwrap();
@@ -1160,6 +1192,8 @@ mod tests {
             test_result_label: None,
             process_label: None,
             diff_stat: String::new(),
+            diff_patch: String::new(),
+            commit_diff: String::new(),
         };
 
         let report = HandoffReport {
@@ -1182,6 +1216,7 @@ mod tests {
             run_log_dir: run_log_dir.clone(),
             setup_stage: None,
             tasks: vec![task],
+            extra_secrets: Vec::new(),
         };
 
         let (_md_path, _copy, summary) = write_handoff(&handoff_dir, &run_log_dir, &report).unwrap();

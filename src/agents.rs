@@ -137,18 +137,23 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub fn packaged_skills_dir() -> Option<PathBuf> {
+    let candidates = [Path::new(".agents").join("skills"), PathBuf::from("skills")];
     if let Ok(cwd) = env::current_dir() {
-        let p = cwd.join("skills");
-        if p.is_dir() {
-            return Some(p);
+        for rel in &candidates {
+            let p = cwd.join(rel);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             for ancestor in dir.ancestors().take(4) {
-                let p = ancestor.join("skills");
-                if p.is_dir() {
-                    return Some(p);
+                for rel in &candidates {
+                    let p = ancestor.join(rel);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
                 }
             }
         }

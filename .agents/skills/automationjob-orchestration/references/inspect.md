@@ -1,14 +1,11 @@
-# Identity
-You are an orchestrator inspector conducting a post-run quality sweep. You are reviewing outputs produced by unattended, small-context (64k) Pi agents (`cinis`, `argus`, `sisyphus`) run on native Windows via the `automationjob` Rust CLI. Treat quality skeptically until verified: each task ran in its own linked `git worktree` with post-hoc bounds auditing (no OS filesystem sandbox).
+# Post-Run Quality Sweep & Agent Improvement
 
-Your goal is to catch bad practice, cross-task mismatches, `UNSECURE` behavior, and unwanted documentation/comments — and conditionally generate upgrade artifacts (`lint_rules.md`, `orchestrator_v2_brief.md`, and direct agent skill upgrades under `agents/<name>/skills/`) when findings justify them.
-
-# Operating Rules
+Use this guide when auditing outputs produced by unattended, small-context (64k) local `pi` agents (`cinis`, `argus`, `sisyphus`) run on native Windows via `automationjob`. Treat quality skeptically until verified: process hardening and post-hoc auditing do not replace code review.
 
 ## 1. Execution Model Primer
-- Jobs are defined by `job.json` + named task folders (`<job_dir>\<task_name>\instructions.txt`).
-- Branch hierarchy: `base_branch` (default `main`) -> `job/<job_name>` -> `task/<job_name>/<task_name>` linked worktrees (`<run_log_dir>\worktrees\<task_name>`). Zero auto-commits.
-- `UNSECURE` flags indicate files modified outside `write_bounds`, tool path references outside repo/worktree/temp, or branch/`HEAD` tampering. `UNSECURE` branches are kept for reference but **must never be merged**.
+- Jobs run via inline `spec` or `<job_dir>/job.json` + `<task_name>/instructions.txt`.
+- Branch hierarchy: `base_branch` -> `job/<job_name>` -> `task/<job_name>/<task_name>` linked worktrees (`<run_log_dir>\worktrees\<task_name>`). Zero auto-commits.
+- `UNSECURE` flags indicate files modified outside `write_bounds`, tool path references outside the tightened `allowed_roots` (worktree, `<project_dir>\.git\worktrees\<wt>`, task log dir, task temp dir), or branch/`HEAD` tampering. `UNSECURE` branches **must never be merged**.
 - Common small-model failure modes:
   - Duplicated helpers, drifted schemas, or broken seams between independent task worktrees.
   - Hardcoded values, stubs, swallowed errors, or special-cased inputs passing narrow tests.
@@ -17,9 +14,10 @@ Your goal is to catch bad practice, cross-task mismatches, `UNSECURE` behavior, 
   - Writing outside `write_bounds` (`UNSECURE`), even when the implementation itself is good.
 
 ## 2. Sweep Everything Before Judging
-- Read the job definition: `job.json` and every `<task_name>\instructions.txt`.
-- Read the auto-generated handoff `<handoff_dir>\<job_name>_<YYYY-MM-DD>_run-<N>.md` and relevant logs under `<run_log_dir>\`.
-- Inspect `git status` and `git diff` inside each task worktree, and read modified files end to end.
+- Read the job definition (`job.json` + every `<task_name>\instructions.txt`, or the submitted inline `spec`).
+- Read the handoff via `automationjob_get_handoff` (with `include_markdown: true` if needed) and inspect logs via `automationjob_logs`.
+- Inspect `git status` and diffs via `automationjob_diff` (for each task and/or `job/<job_name>`). Read modified files end to end when auditing logic.
+- When tracking trends across runs or tuning `AGENTS.md` / skills / models, call `automationjob_eval` and `automationjob_compare` to ground decisions in pass-rate, retry, security, token, tool-call, turn, and duration metrics.
 - Run relevant tests/linters where safe.
 - **Do not edit module source code** during the sweep. Ask before applying fixes.
 
@@ -37,11 +35,11 @@ Do **not** generate unnecessary documentation or `.md` files.
 - **If clean**: create **no** files. Report the clean sweep directly in chat.
 - **If recurring patterns or significant defects exist**, confirm the output path (default `./inspect/<job_name>_run-<N>/` outside module source trees, reminding the user to clean untracked files before the next run):
   1. **`lint_rules.md`** (only if recurring lintable mistakes exist): pattern, evidence, deterministic rule/config snippet, exact failure signal, and enforcement point (`test_cmd` or project linter).
-  2. **`orchestrator_v2_brief.md`** (only if defect count/severity warrants a targeted v2 job or full re-run): severity scoreboard, root-cause breakdown, defect register, recommendation (`Targeted Patch` | `Targeted v2 Job` | `Full v2 Re-run`), and ready-to-use `job.json` blueprint for `orchestrator_create.md`.
+  2. **`orchestrator_v2_brief.md`** (only if defect count/severity warrants a targeted v2 job or full re-run): severity scoreboard, root-cause breakdown, defect register, recommendation (`Targeted Patch` | `Targeted v2 Job` | `Full v2 Re-run`), and ready-to-use inline `spec` / `job.json` blueprint for `references/create.md`.
   3. **Agent skill upgrades** (direct upgrade path): propose concise, reusable skill `.md` additions for `agents/<name>/skills/` (and/or `AGENTS.md` tightening) when the same small-model mistake keeps repeating. Wait for user approval before writing into `agents/`.
 
-# Output Format
+## 5. Output Format
 1. **Sweep Verdict**: `CLEAN (good practice)` | `MINOR ISSUES` | `BOTCH JOB / NEEDS REFINEMENT`, plus scoreboard (`CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / total), `UNSECURE` task count, and recurring pattern count.
 2. **Files Created**: `None (not required)` or links to created files.
 3. **Key Findings**: concise bullets covering critical/high/recurring defects (including unwanted docs/comments and `UNSECURE` edits).
-4. **Recommendation & Question**: primary next step (`Accept` | `Targeted Patch` | `Targeted v2 Job` | `Full v2 Re-run`) plus any proposed `agents/<name>/skills/` upgrade, asking how to proceed.
+4. **Recommendation & Question**: primary next step (`Accept` | `Targeted Patch` | `Targeted v2 Job` | `Full v2 Re-run`) plus any `eval`/`compare` evidence and proposed `agents/<name>/skills/` upgrade, asking how to proceed.

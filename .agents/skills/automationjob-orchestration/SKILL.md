@@ -1,27 +1,58 @@
 ---
 name: automationjob-orchestration
 description: >-
-  Cold-orchestrate background coding, research, or automation jobs via the local
-  automationjob MCP server without burning frontier tokens while local Pi runs.
-  Use when delegating isolated tasks to local agents (cinis, argus, sisyphus),
-  checking detached job status/handoffs, inspecting logs or diffs, or
-  cancelling/resuming runs.
+  Cold-orchestrate isolated background coding, research, and automation jobs on
+  native Windows via the local automationjob MCP server (or CLI) without burning
+  frontier tokens while local Pi agents run. Use when planning/creating jobs,
+  delegating tasks to cinis/argus/sisyphus, checking detached job status or
+  handoffs, inspecting diffs/logs/evals, cancelling/resuming runs, or running a
+  post-run quality sweep.
 ---
 
-# Automationjob Cold Orchestration
+# Automationjob Orchestration
 
-Use this exact 4-step loop so zero frontier tokens are burned while local `pi` executes:
+Single unified skill for cold-orchestrating small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `automationjob`. Keep context light: read the focused reference file for the phase you are in instead of guessing schemas or rules.
 
-1. **Validate first**: Call `automationjob_validate_job` with an inline `spec` (or existing `job` name/path). The target repository must be a top-level git repo with a clean working tree and non-detached `HEAD`.
-2. **Submit detached**: Call `automationjob_run_job` with `detach: true` (default) and optional `notify: true`, `sentinel`, `webhook`, or `on_complete`.
-3. **End the turn immediately**: Return the `job_id` and `status_path` to the user. Do **not** poll in a loop while the local worker runs.
+## Default Cold-Orchestration Loop (MCP)
+
+Use this 4-step loop so zero frontier tokens are burned while local `pi` executes:
+
+1. **Validate first**: Call `automationjob_validate_job` with an inline `spec` (preferred — no manual folder authoring) or an existing `job` name/path. Confirm the target repo is a top-level git repo with a clean working tree and non-detached `HEAD`.
+2. **Submit detached**: Call `automationjob_run_job` with `detach: true` (default) and optional `notify`, `sentinel`, `webhook`, or `on_complete`.
+3. **End the turn immediately**: Return `job_id` and `status_path` to the user. Do **not** poll in a loop while the local worker runs.
 4. **Inspect on follow-up / wake**:
-   - Call `automationjob_status` to check live or finished state.
-   - Call `automationjob_get_handoff` to read the compact machine-readable handoff (set `include_markdown: true` only when full prose is needed).
-   - Only if needed, call `automationjob_logs`, `automationjob_diff`, `automationjob_cancel`, or `automationjob_resume_job`.
+   - `automationjob_status` for live or finished state.
+   - `automationjob_get_handoff` for the compact machine-readable handoff (`include_markdown: true` only when full prose/diff is needed).
+   - Only if needed: `automationjob_logs`, `automationjob_diff`, `automationjob_cancel`, `automationjob_resume_job`, `automationjob_eval`, `automationjob_compare`.
 
-## Key Safety Rules
+Use `automationjob_list_agents` or `automationjob_health` before submitting if unsure which agent or local model endpoint is ready.
 
-- Never merge a task flagged `UNSECURE` (edits outside `write_bounds`, out-of-scope path references, or branch/`HEAD` tampering).
-- Check both process exit status and parsed worker status (`PASS` / `FAIL` / `BLOCKED` / `UNKNOWN`).
-- Use `automationjob_list_agents` or `automationjob_health` before submitting if unsure which agent (`cinis`, `argus`, `sisyphus`) or local model endpoint is ready.
+## Agent Roster
+
+- `cinis` — coding (`read,edit,write,powershell,grep,find,ls`)
+- `argus` — research / review (read-only; `edit,write,powershell,bash` excluded)
+- `sisyphus` — automation (`read,edit,write,powershell,grep,find,ls`)
+
+Tasks can override `agent`, `provider`, `model`, `test_cmd`, `task_timeout_secs`, `max_retries`, and `stop_on` individually to run **implement → test → review → fix** loops.
+
+## Safety & Isolation Rules
+
+- **Clean repo, non-mutating HEAD**: `automationjob` creates `job/<job_name>` and linked worktrees `task/<job_name>/<task_name>` without switching your active `HEAD` or auto-committing.
+- **Process hardening & redaction**: Tasks run inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), with isolated per-task `TEMP`/`TMP`, secret env vars stripped, elevated admin privileges dropped via a restricted token when launched elevated, and secrets redacted from logs, handoffs, and `config show`.
+- **Tightened audit bounds**: `allowed_roots` permits only the task worktree, its `<project_dir>\.git\worktrees\<wt>` metadata dir, task log dir, and isolated task temp dir (not the whole `project_dir`).
+- **Never merge `UNSECURE`**: Any edit outside `write_bounds`, out-of-scope path reference, or branch/`HEAD` change flags the task `UNSECURE` and exits non-zero. If `HEAD` changes, a `commit_diff` is captured in the handoff. No auto-reversion occurs; inspect before discarding.
+- **Check both signals**: Process exit code (`exit 0`, `exit N`, `timeout`) is separate from parsed `Worker Status` (`PASS` / `FAIL` / `BLOCKED` / `UNKNOWN`). Silent exit-`0` failures are caught by `Worker Status` and fail the overall run.
+- **No unwanted changes**: Do not merge, delete branches/worktrees, revert files, edit `agents/`, or start a new job without user approval.
+
+## Phase Reference Guides (Read On Demand)
+
+- **Creating / scaffolding jobs (`inline spec`, `job.json`, `write_bounds`, prompt rules, CLI fallback)**: [references/create.md](references/create.md)
+- **Reading handoffs & deciding next steps (compact JSON, markdown, test sweep, merge/retry/resume)**: [references/handoff.md](references/handoff.md)
+- **Post-run quality sweep (`UNSECURE`, small-model defects, `lint_rules.md`, `orchestrator_v2_brief.md`, skill upgrades)**: [references/inspect.md](references/inspect.md)
+
+## Quick MCP Tool Index
+
+- Discovery: `automationjob_list_jobs`, `automationjob_list_agents`, `automationjob_health`, `automationjob_history`
+- Lifecycle: `automationjob_init_job`, `automationjob_validate_job`, `automationjob_run_job`, `automationjob_resume_job`, `automationjob_cancel`
+- Inspection: `automationjob_status`, `automationjob_get_handoff`, `automationjob_logs`, `automationjob_diff`
+- Improvement: `automationjob_eval`, `automationjob_compare`

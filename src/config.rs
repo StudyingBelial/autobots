@@ -42,6 +42,8 @@ pub struct Config {
     pub model_api_key: String,
     #[serde(default)]
     pub model_load_bat: String,
+    #[serde(default)]
+    pub model_unload_cmd: String,
     #[serde(default = "default_model_timeout")]
     pub model_start_timeout: u64,
     #[serde(default = "default_task_timeout")]
@@ -54,6 +56,8 @@ pub struct Config {
     pub root_sandbox_dir: String,
     #[serde(default)]
     pub handoff_dir: String,
+    #[serde(default)]
+    pub handoff_include_patch: bool,
     #[serde(default = "default_base_branch")]
     pub base_branch: String,
     #[serde(default)]
@@ -328,12 +332,13 @@ pub fn effective_worktrees_root(
 pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("Config file:         {}", cfg_path.display());
     println!("model_load_bat:      {}", if cfg.model_load_bat.is_empty() { "(none)" } else { &cfg.model_load_bat });
+    println!("model_unload_cmd:    {}", if cfg.model_unload_cmd.trim().is_empty() { "(none)" } else { &cfg.model_unload_cmd });
     println!("model_name:          {}", if cfg.model_name.is_empty() { "(unset)" } else { &cfg.model_name });
     println!("model_base_url:      {}", cfg.model_base_url);
     println!("model_health_url:    {}", cfg.model_health_url);
     println!("model_provider:      {}", cfg.model_provider);
     println!("model_api:           {}", cfg.model_api);
-    println!("model_api_key:       {}", cfg.model_api_key);
+    println!("model_api_key:       {}", crate::redact::mask_secret(&cfg.model_api_key));
     println!("model_start_timeout: {}", cfg.model_start_timeout);
     println!("task_timeout_secs:   {}", cfg.task_timeout_secs);
     println!("max_retries:         {}", cfg.max_retries);
@@ -361,6 +366,7 @@ pub fn print_config(cfg: &Config, cfg_path: &Path) {
             &cfg.handoff_dir
         }
     );
+    println!("handoff_include_patch: {}", cfg.handoff_include_patch);
     println!("base_branch:         {}", cfg.base_branch);
     println!(
         "dependency_mode:     {}",
@@ -662,6 +668,16 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
         }
         "root_sandbox_dir" => cfg.root_sandbox_dir = clearable.to_string(),
         "handoff_dir" => cfg.handoff_dir = clearable.to_string(),
+        "handoff_include_patch" => match val.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => cfg.handoff_include_patch = true,
+            "false" | "0" | "no" | "off" => cfg.handoff_include_patch = false,
+            _ => {
+                return Err(
+                    "handoff_include_patch must be a boolean ('true' or 'false').".to_string(),
+                )
+            }
+        },
+        "model_unload_cmd" => cfg.model_unload_cmd = clearable.to_string(),
         "base_branch" => {
             if val.is_empty() {
                 return Err("base_branch cannot be empty.".to_string());
@@ -714,7 +730,7 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
         },
         other => {
             return Err(format!(
-                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, max_retries, retry_stop_on, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir, on_complete_cmd, webhook_url, notify_on_complete"
+                "Unknown config key '{other}'. Valid keys: model_load_bat, model_unload_cmd, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, max_retries, retry_stop_on, root_sandbox_dir, handoff_dir, handoff_include_patch, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir, on_complete_cmd, webhook_url, notify_on_complete"
             ));
         }
     }
@@ -803,12 +819,14 @@ mod tests {
             model_health_url: default_health_url(),
             model_api_key: default_api_key(),
             model_load_bat: String::new(),
+            model_unload_cmd: String::new(),
             model_start_timeout: default_model_timeout(),
             task_timeout_secs: default_task_timeout(),
             max_retries: 0,
             retry_stop_on: Vec::new(),
             root_sandbox_dir: String::new(),
             handoff_dir: String::new(),
+            handoff_include_patch: false,
             base_branch: default_base_branch(),
             dependency_mode: DependencyMode::Separate,
             agents_dir: "agents".to_string(),

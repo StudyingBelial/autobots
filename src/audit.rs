@@ -144,15 +144,25 @@ pub fn scan_events(
     worktree_dir: &Path,
     project_dir: &Path,
     task_log_dir: &Path,
+    task_temp_dir: Option<&Path>,
 ) -> (String, String, Vec<String>) {
     let raw = std::fs::read_to_string(events_jsonl).unwrap_or_default();
     let mut allowed_roots = vec![
         normalize_win_path_str(&strip_win_prefix(worktree_dir).to_string_lossy()),
-        normalize_win_path_str(&strip_win_prefix(project_dir).to_string_lossy()),
         normalize_win_path_str(&strip_win_prefix(task_log_dir).to_string_lossy()),
     ];
-    if let Ok(tmp) = std::env::var("TEMP") {
-        allowed_roots.push(normalize_win_path_str(&tmp));
+    if let Some(wt_name) = worktree_dir.file_name().and_then(|n| n.to_str()) {
+        if !wt_name.trim().is_empty() {
+            let wt_git_meta = project_dir.join(".git").join("worktrees").join(wt_name);
+            allowed_roots.push(normalize_win_path_str(
+                &strip_win_prefix(&wt_git_meta).to_string_lossy(),
+            ));
+        }
+    }
+    if let Some(tmp) = task_temp_dir {
+        allowed_roots.push(normalize_win_path_str(
+            &strip_win_prefix(tmp).to_string_lossy(),
+        ));
     }
 
     let mut out_of_repo = BTreeSet::new();
@@ -272,6 +282,7 @@ pub fn audit_task(
     worktree_dir: &Path,
     project_dir: &Path,
     task_log_dir: &Path,
+    task_temp_dir: Option<&Path>,
 ) -> TaskAudit {
     let before_set: BTreeSet<&str> = before.changed_files.iter().map(String::as_str).collect();
     let new_or_modified: Vec<String> = after
@@ -290,8 +301,13 @@ pub fn audit_task(
     let branch_tampered = after.branch != before.branch;
     let head_tampered = after.head_sha != before.head_sha;
 
-    let (worker_status, last_message, out_of_repo_refs) =
-        scan_events(events_jsonl, worktree_dir, project_dir, task_log_dir);
+    let (worker_status, last_message, out_of_repo_refs) = scan_events(
+        events_jsonl,
+        worktree_dir,
+        project_dir,
+        task_log_dir,
+        task_temp_dir,
+    );
 
     let secure = out_of_bounds_files.is_empty()
         && out_of_repo_refs.is_empty()
@@ -334,7 +350,7 @@ mod tests {
         .join("\n");
         let path = write_temp_events("conn-err", &events);
         let dummy = Path::new(".");
-        let (status, last_msg, _) = scan_events(&path, dummy, dummy, dummy);
+        let (status, last_msg, _) = scan_events(&path, dummy, dummy, dummy, None);
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(status, "FAIL");
@@ -351,9 +367,31 @@ mod tests {
         .join("\n");
         let path = write_temp_events("recovered", &events);
         let dummy = Path::new(".");
-        let (status, _, _) = scan_events(&path, dummy, dummy, dummy);
+        let (status, _, _) = scan_events(&path, dummy, dummy, dummy, None);
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(status, "PASS");
+    }
+
+    #[test]
+    fn scan_events_flags_project_dir_but_allows_task_git_meta_and_temp() {
+        let events = [
+            r#"{"type":"tool_execution_start","toolName":"read","args":{"path":"C:\\repo\\secret.txt"}}"#,
+            r#"{"type":"tool_execution_start","toolName":"read","args":{"path":"C:\\repo\\.git\\worktrees\\t1\\HEAD"}}"#,
+            r#"{"type":"tool_execution_start","toolName":"read","args":{"path":"C:\\logs\\t1\\tmp\\scratch.txt"}}"#,
+            r#"{"type":"tool_execution_start","toolName":"read","args":{"path":"C:\\wt\\t1\\src\\lib.rs"}}"#,
+        ]
+        .join("\n");
+        let path = write_temp_events("allowed-roots", &events);
+        let (_, _, refs) = scan_events(
+            &path,
+            Path::new(r"C:\wt\t1"),
+            Path::new(r"C:\repo"),
+            Path::new(r"C:\logs\t1"),
+            Some(Path::new(r"C:\logs\t1\tmp")),
+        );
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(refs, vec![r"C:\repo\secret.txt".to_string()]);
     }
 }

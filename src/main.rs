@@ -9,6 +9,7 @@ mod history;
 mod job;
 mod mcp;
 mod orchestrate;
+mod redact;
 mod runner;
 mod sandbox;
 mod setup;
@@ -360,6 +361,12 @@ fn handle_config_cli(config_override: Option<&std::path::Path>, action: Option<C
             if json {
                 let mut val = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
                 if let Some(obj) = val.as_object_mut() {
+                    if let Some(k) = obj.get("model_api_key").and_then(|v| v.as_str()) {
+                        obj.insert(
+                            "model_api_key".to_string(),
+                            serde_json::Value::String(redact::mask_secret(k)),
+                        );
+                    }
                     obj.insert(
                         "config_path".to_string(),
                         serde_json::Value::String(cfg_path.to_string_lossy().to_string()),

@@ -121,7 +121,7 @@ jobs:
 
           Copy-Item "target\release\automationjob.exe" "$stage\automationjob.exe"
           Copy-Item "agents" "$stage\agents" -Recurse
-          Copy-Item "skills" "$stage\skills" -Recurse
+          Copy-Item ".agents\skills" "$stage\skills" -Recurse
           Copy-Item "LICENSE" "$stage\LICENSE"
 
           $zipPath = "dist\automationjob-$version-windows-x64.zip"

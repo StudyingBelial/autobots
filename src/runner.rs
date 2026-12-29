@@ -758,6 +758,22 @@ pub fn check_model_health_json(cfg: &Config) -> serde_json::Value {
     })
 }
 
+fn run_model_unload(cfg: &Config, model_status: &str, quiet: bool) {
+    let cmd_str = cfg.model_unload_cmd.trim();
+    if cmd_str.is_empty() || model_status == "skipped_by_flag" {
+        return;
+    }
+    log_line!(quiet, "Running model_unload_cmd...");
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str])
+        .status();
+    match status {
+        Ok(s) if s.success() => log_line!(quiet, "Model unload command completed."),
+        Ok(s) => eprintln!("WARNING: model_unload_cmd exited with code {:?}.", s.code()),
+        Err(e) => eprintln!("WARNING: Failed to run model_unload_cmd: {e}"),
+    }
+}
+
 fn schedule_shutdown(delay_secs: u64, quiet: bool) {
     let status = Command::new("shutdown")
         .args(["/s", "/t", &delay_secs.to_string()])
@@ -801,11 +817,11 @@ fn ensure_model_ready(cfg: &Config, skip: bool, quiet: bool) -> Result<String, S
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     let loader_str = loader_path.to_string_lossy().to_string();
-    let ps_cmd = format!(
-        "Start-Process -FilePath 'cmd.exe' -ArgumentList @('/k','call','\"{loader_str}\"') -WorkingDirectory '{work_dir}'"
-    );
+    let ps_cmd = "Start-Process -FilePath 'cmd.exe' -ArgumentList @('/k','call',('\"' + $env:AUTOMATIONJOB_MODEL_LOADER + '\"')) -WorkingDirectory $env:AUTOMATIONJOB_MODEL_WORKDIR";
     let launched = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps_cmd])
+        .args(["-NoProfile", "-Command", ps_cmd])
+        .env("AUTOMATIONJOB_MODEL_LOADER", &loader_str)
+        .env("AUTOMATIONJOB_MODEL_WORKDIR", &work_dir)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1522,6 +1538,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
     let mut setup_stage = None;
     let mut setup_failed = false;
+    let extra_secrets = crate::redact::extra_secrets_from_api_key(&cfg.model_api_key);
     if let Some(ref cmd_str) = loaded.setup_cmd {
         job_state.current_task = Some("setup".to_string());
         job_state.current_attempt = Some(1);
@@ -1530,6 +1547,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
         log_line!(quiet, "\n--- SETUP: {cmd_str} ---");
         let s_dir = run_log_dir.join("stages").join("setup");
+        let setup_tmp = s_dir.join("tmp");
         let res = sandbox::run_powershell_cmd(
             cmd_str,
             &loaded.project_dir,
@@ -1537,6 +1555,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             &s_dir.join("stdout.log"),
             &s_dir.join("stderr.log"),
             !quiet,
+            Some(&setup_tmp),
+            &extra_secrets,
         )?;
         setup_failed = !res.success();
         log_line!(
@@ -1650,6 +1670,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             test_result_label: Some(pt.test_result.clone()),
                             process_label: Some(pt.process.clone()),
                             diff_stat: String::new(),
+                            diff_patch: String::new(),
+                            commit_diff: String::new(),
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -1715,6 +1737,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             test_result_label: None,
                             process_label: None,
                             diff_stat: String::new(),
+                            diff_patch: String::new(),
+                            commit_diff: String::new(),
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -1727,6 +1751,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             };
 
             let task_log_dir = run_log_dir.join("tasks").join(&task.name);
+            let task_temp_dir = task_log_dir.join("tmp");
             let session_dir = task_log_dir.join("session");
             let events_path = task_log_dir.join("events.jsonl");
             let stderr_path = task_log_dir.join("stderr.log");
@@ -1734,6 +1759,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             let test_stderr_path = task_log_dir.join("test_stderr.log");
             fs::create_dir_all(&session_dir)
                 .map_err(|e| format!("Failed to create {}: {e}", session_dir.display()))?;
+            let _ = fs::create_dir_all(&task_temp_dir);
 
             let (task_branch, wt_dir) = git::create_task_worktree(
                 &tc.git,
@@ -1831,6 +1857,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     task_timeout,
                     live_stdout_cb,
                     !quiet,
+                    Some(&task_temp_dir),
+                    &extra_secrets,
                 )?;
                 let attempt_telemetry =
                     telemetry::parse_events_telemetry(&events_path, run_result.duration_ms);
@@ -1848,6 +1876,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     &wt_dir,
                     &loaded.project_dir,
                     &task_log_dir,
+                    Some(&task_temp_dir),
                 );
                 let diff_stat = git::diff_stat(&tc.git, &wt_dir);
 
@@ -1860,6 +1889,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         &test_stdout_path,
                         &test_stderr_path,
                         !quiet,
+                        Some(&task_temp_dir),
+                        &extra_secrets,
                     )?)
                 } else {
                     None
@@ -1945,6 +1976,19 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 }
             }
 
+            let final_after = git::snapshot_worktree(&tc.git, &wt_dir).ok();
+            let commit_diff = match final_after {
+                Some(ref aft) if aft.head_sha != initial_before.head_sha => {
+                    git::diff_range(&tc.git, &wt_dir, &initial_before.head_sha, &aft.head_sha)
+                }
+                _ => String::new(),
+            };
+            let diff_patch = if cfg.handoff_include_patch {
+                git::diff_full(&tc.git, &wt_dir)
+            } else {
+                String::new()
+            };
+
             let process_ok = last_run_result.success();
             let merge_outcome = git::finalize_task_dependency(
                 &tc.git,
@@ -2015,6 +2059,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 test_result_label: None,
                 process_label: None,
                 diff_stat: last_diff_stat,
+                diff_patch,
+                commit_diff,
             });
             job_state.tasks_completed = task_records.len();
             job_state.touch();
@@ -2040,7 +2086,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
         model_name: cfg.model_name.clone(),
         prompt_version: default_prompt_version,
         model_base_url: cfg.model_base_url.clone(),
-        model_status: ctx.model_status,
+        model_status: ctx.model_status.clone(),
         project_dir: loaded.project_dir.clone(),
         root_sandbox_dir: ctx.effective_root_sandbox,
         base_branch: ctx.base_branch,
@@ -2052,6 +2098,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
         run_log_dir: run_log_dir.clone(),
         setup_stage,
         tasks: task_records,
+        extra_secrets,
     };
 
     let (handoff_path, handoff_copy, summary) =
@@ -2112,6 +2159,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     log_line!(quiet, "Compact:      {}", summary.compact_handoff_path);
     log_line!(quiet, "Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
 
+    run_model_unload(cfg, &ctx.model_status, quiet);
     if ctx.shutdown_after {
         schedule_shutdown(300, quiet);
     }

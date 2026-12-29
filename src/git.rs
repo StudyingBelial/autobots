@@ -491,6 +491,29 @@ pub fn diff_full(git_exe: &Path, wt_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+pub fn diff_range(git_exe: &Path, wt_dir: &Path, from_sha: &str, to_sha: &str) -> String {
+    let from = from_sha.trim();
+    let to = to_sha.trim();
+    if from.is_empty() || to.is_empty() || from == to {
+        return String::new();
+    }
+    let range = format!("{from}..{to}");
+    git_cmd(git_exe, wt_dir, &["diff", "--stat", &range])
+        .map(|stat| {
+            let patch = git_cmd(git_exe, wt_dir, &["diff", &range])
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+            if stat.stdout.trim().is_empty() {
+                patch
+            } else if patch.trim().is_empty() {
+                stat.stdout
+            } else {
+                format!("{}\n{}", stat.stdout.trim(), patch.trim())
+            }
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
