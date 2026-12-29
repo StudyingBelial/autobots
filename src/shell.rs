@@ -1,7 +1,8 @@
 use crate::agents;
 use crate::config::{
-    add_extra_agents_dir, load_config, print_config, remove_extra_agents_dir, resolve_config_path,
-    save_config, sync_pi_models_json, update_config_value,
+    add_extra_agents_dir, load_config, print_agent_profile, print_agent_profiles, print_config,
+    remove_agent_profile, remove_extra_agents_dir, resolve_config_path, save_config,
+    sync_pi_models_json, update_config_value, upsert_agent_profile,
 };
 use crate::deps;
 use crate::history;
@@ -66,7 +67,7 @@ fn print_banner(config_override: Option<&Path>) {
 
 fn print_help() {
     println!("Commands:");
-    println!("  /run [job] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--no-model-start] [--shutdown]");
+    println!("  /run [job] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
     println!("      Run a job by name (in jobs dir), folder path, or job.json path");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
@@ -84,6 +85,8 @@ fn print_help() {
     println!("      Add an additional agents directory (base agents dir remains valid)");
     println!("  /config remove-agent-dir <path>");
     println!("      Remove an additional agents directory");
+    println!("  /config profile list|show <name>|set <name> [--tools ...] [--exclude-tools ...] [--extensions ...] [--skills ...]|remove <name>");
+    println!("      Manage agent profiles in config.json");
     println!("  /setup [--skip-install]");
     println!("      Run interactive initial setup");
     println!("  /deps [--install]");
@@ -145,8 +148,79 @@ fn handle_config(config_override: Option<&Path>, args: &[String]) -> Result<(), 
             }
             Ok(())
         }
+        "profile" => {
+            let sub = args.get(1).map(|s| s.to_ascii_lowercase());
+            match sub.as_deref() {
+                None | Some("list") => {
+                    print_agent_profiles(&cfg);
+                    Ok(())
+                }
+                Some("show") => {
+                    let name = args
+                        .get(2)
+                        .ok_or_else(|| "Usage: /config profile show <name>".to_string())?;
+                    print_agent_profile(&cfg, name)
+                }
+                Some("remove") => {
+                    let name = args
+                        .get(2)
+                        .ok_or_else(|| "Usage: /config profile remove <name>".to_string())?;
+                    if remove_agent_profile(&mut cfg, name)? {
+                        save_config(&cfg_path, &cfg)?;
+                        println!("Removed agent profile '{name}'.");
+                    } else {
+                        println!("Agent profile not found: {name}");
+                    }
+                    Ok(())
+                }
+                Some("set") => {
+                    let name = args
+                        .get(2)
+                        .ok_or_else(|| "Usage: /config profile set <name> [--tools a,b] [--exclude-tools c,d] [--extensions e,f] [--skills s,t]".to_string())?;
+                    let mut tools: Option<String> = None;
+                    let mut exclude_tools: Option<String> = None;
+                    let mut extensions: Option<String> = None;
+                    let mut skills: Option<String> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--tools" => {
+                                i += 1;
+                                tools = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --tools".to_string())?);
+                            }
+                            "--exclude-tools" => {
+                                i += 1;
+                                exclude_tools = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --exclude-tools".to_string())?);
+                            }
+                            "--extensions" => {
+                                i += 1;
+                                extensions = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --extensions".to_string())?);
+                            }
+                            "--skills" => {
+                                i += 1;
+                                skills = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --skills".to_string())?);
+                            }
+                            other => return Err(format!("Unknown /config profile set option: {other}")),
+                        }
+                        i += 1;
+                    }
+                    let updated = upsert_agent_profile(
+                        &mut cfg,
+                        name,
+                        tools.as_deref(),
+                        exclude_tools.as_deref(),
+                        extensions.as_deref(),
+                        skills.as_deref(),
+                    )?;
+                    save_config(&cfg_path, &cfg)?;
+                    println!("Updated agent profile '{updated}'.");
+                    Ok(())
+                }
+                _ => Err("Usage: /config profile list|show <name>|set <name> [flags]|remove <name>".to_string()),
+            }
+        }
         _ => Err(
-            "Usage: /config [show] | /config set <key> <value> | /config add-agent-dir <path> | /config remove-agent-dir <path>"
+            "Usage: /config [show] | /config set <key> <value> | /config add-agent-dir <path> | /config remove-agent-dir <path> | /config profile ..."
                 .to_string(),
         ),
     }
@@ -159,6 +233,8 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
     let mut handoff_override: Option<String> = None;
     let mut no_model_start = false;
     let mut shutdown_override: Option<bool> = None;
+    let mut non_interactive = false;
+    let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -204,6 +280,12 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
             "--no-shutdown" => {
                 shutdown_override = Some(false);
             }
+            "--non-interactive" | "--yes" | "-y" => {
+                non_interactive = true;
+            }
+            "--json" => {
+                json_output = true;
+            }
             other if !other.starts_with('-') && job_override.is_none() => {
                 job_override = Some(other.to_string());
             }
@@ -214,15 +296,25 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
         i += 1;
     }
 
-    runner::run_job(
+    let opts = runner::RunOptions {
         config_override,
-        agent_override.as_deref(),
-        job_override.as_deref(),
-        branch_override.as_deref(),
-        handoff_override.as_deref(),
+        agent_override: agent_override.as_deref(),
+        job_override: job_override.as_deref(),
+        branch_override: branch_override.as_deref(),
+        handoff_override: handoff_override.as_deref(),
         no_model_start,
         shutdown_override,
-    )
+        non_interactive,
+        json_output,
+    };
+    let summary = runner::run_job(&opts)?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
 }
 
 fn handle_health(config_override: Option<&Path>) -> Result<(), String> {

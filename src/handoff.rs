@@ -1,7 +1,9 @@
 use crate::audit::TaskAudit;
 use crate::config::DependencyMode;
 use crate::git::strip_win_prefix;
-use crate::history::{compute_overall_status, write_run_summary, RunSummary, TaskSummary};
+use crate::history::{
+    compute_overall_status, exit_code_for_status, write_run_summary, RunSummary, TaskSummary,
+};
 use crate::sandbox::RunResult;
 use chrono::Local;
 use std::fs;
@@ -23,6 +25,8 @@ pub struct TaskRecord {
     pub write_bounds: Vec<String>,
     pub depends_on: Option<String>,
     pub merge_note: Option<String>,
+    pub merge_failed: bool,
+    pub skipped: bool,
     pub run_result: RunResult,
     pub audit: TaskAudit,
     pub test_result: Option<RunResult>,
@@ -76,7 +80,7 @@ pub fn write_handoff(
     handoff_dir: &Path,
     run_log_dir: &Path,
     report: &HandoffReport,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf, RunSummary), String> {
     let date_str = Local::now().format("%Y-%m-%d").to_string();
     let file_name = format!("{}_{}_run-{}.md", report.job_name, date_str, report.run_number);
 
@@ -97,12 +101,17 @@ pub fn write_handoff(
         .as_ref()
         .map(|s| !s.result.success())
         .unwrap_or(false);
-    let task_failures = report.tasks.iter().filter(|t| !t.run_result.success()).count();
+    let task_failures = report
+        .tasks
+        .iter()
+        .filter(|t| !t.skipped && !t.run_result.success())
+        .count();
     let test_failures = report
         .tasks
         .iter()
         .filter(|t| t.test_result.as_ref().map(|r| !r.success()).unwrap_or(false))
         .count();
+    let merge_failures = report.tasks.iter().filter(|t| t.merge_failed).count();
 
     let mut md = String::new();
     md.push_str(&format!("# Handoff: {} (run-{})\n\n", report.job_name, report.run_number));
@@ -131,6 +140,7 @@ pub fn write_handoff(
     md.push_str(&format!("- Overall security: {overall_security} ({unsecure_count} unsecure task(s))\n"));
     md.push_str(&format!("- Task failures: {task_failures}\n"));
     md.push_str(&format!("- Test failures: {test_failures}\n"));
+    md.push_str(&format!("- Merge failures: {merge_failures}\n"));
     md.push_str(&format!("- Setup failed: {setup_failed}\n"));
     md.push_str(&format!(
         "- Log directory: {}\n",
@@ -168,6 +178,11 @@ pub fn write_handoff(
         } else {
             "UNSECURE"
         };
+        let process_col = if task.skipped {
+            "skipped".to_string()
+        } else {
+            fmt_exit(&task.run_result)
+        };
         let test_col = match task.test_result {
             Some(ref tr) => fmt_exit(tr),
             None => "skipped".to_string(),
@@ -175,7 +190,7 @@ pub fn write_handoff(
         md.push_str(&format!(
             "| {} | {} | {} | {} | {} | `{}` |\n",
             task.name,
-            fmt_exit(&task.run_result),
+            process_col,
             task.audit.worker_status,
             sec,
             test_col,
@@ -204,7 +219,14 @@ pub fn write_handoff(
         if let Some(ref note) = task.merge_note {
             md.push_str(&format!("- Dependency merge note: {note}\n"));
         }
-        md.push_str(&format!("- Process: {}\n", fmt_exit(&task.run_result)));
+        md.push_str(&format!(
+            "- Process: {}\n",
+            if task.skipped {
+                "skipped".to_string()
+            } else {
+                fmt_exit(&task.run_result)
+            }
+        ));
         md.push_str(&format!("- Worker status: {}\n", task.audit.worker_status));
         md.push_str(&format!(
             "- Security: {}\n",
@@ -287,8 +309,12 @@ pub fn write_handoff(
         .iter()
         .map(|t| TaskSummary {
             name: t.name.clone(),
-            process: fmt_exit(&t.run_result),
-            process_ok: t.run_result.success(),
+            process: if t.skipped {
+                "skipped".to_string()
+            } else {
+                fmt_exit(&t.run_result)
+            },
+            process_ok: !t.skipped && t.run_result.success(),
             worker_status: t.audit.worker_status.clone(),
             security: if t.audit.secure {
                 "SECURE".to_string()
@@ -301,8 +327,20 @@ pub fn write_handoff(
                 .map(fmt_exit)
                 .unwrap_or_else(|| "skipped".to_string()),
             branch: t.branch.clone(),
+            merge_failed: t.merge_failed,
+            merge_note: t.merge_note.clone(),
+            skipped: t.skipped,
         })
         .collect();
+
+    let overall_status = compute_overall_status(
+        setup_failed,
+        task_failures,
+        test_failures,
+        merge_failures,
+        overall_security,
+    );
+    let exit_code = exit_code_for_status(&overall_status);
 
     let summary = RunSummary {
         job_name: report.job_name.clone(),
@@ -310,21 +348,58 @@ pub fn write_handoff(
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         agent_name: report.agent_name.clone(),
         model_name: report.model_name.clone(),
-        overall_status: compute_overall_status(
-            setup_failed,
-            task_failures,
-            test_failures,
-            overall_security,
-        ),
+        overall_status,
+        exit_code,
         security: overall_security.to_string(),
         task_failures,
         test_failures,
+        merge_failures,
         setup_failed,
+        root_sandbox_dir: report.root_sandbox_dir.clone(),
         log_dir: strip_win_prefix(&report.run_log_dir).to_string_lossy().to_string(),
         handoff_path: strip_win_prefix(&primary_path).to_string_lossy().to_string(),
         tasks: summary_tasks,
     };
-    let _ = write_run_summary(run_log_dir, &summary);
+    write_run_summary(run_log_dir, &summary)?;
 
-    Ok((primary_path, log_copy_path))
+    Ok((primary_path, log_copy_path, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn write_handoff_propagates_summary_write_errors() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("automationjob-handoff-{nanos}"));
+        let handoff_dir = base.join("handoff");
+        let run_log_dir = base.join("run");
+        fs::create_dir_all(run_log_dir.join("summary.json")).unwrap();
+
+        let report = HandoffReport {
+            job_name: "demo".to_string(),
+            run_number: 1,
+            agent_name: "cinis".to_string(),
+            model_name: "m".to_string(),
+            model_base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model_status: "skipped".to_string(),
+            project_dir: base.clone(),
+            root_sandbox_dir: String::new(),
+            base_branch: "main".to_string(),
+            job_branch: "job/demo".to_string(),
+            dependency_mode: DependencyMode::Separate,
+            run_log_dir: run_log_dir.clone(),
+            setup_stage: None,
+            tasks: Vec::new(),
+        };
+
+        let res = write_handoff(&handoff_dir, &run_log_dir, &report);
+        assert!(res.is_err(), "expected summary.json write error to propagate");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

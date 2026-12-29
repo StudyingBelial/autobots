@@ -1,21 +1,48 @@
 use crate::agents::{self, AgentInfo};
-use crate::audit;
+use crate::audit::{self, TaskAudit};
 use crate::config::{
-    effective_base_branch, effective_handoff_dir, load_config, resolve_config_path,
-    sync_pi_models_json, Config,
+    effective_base_branch, effective_handoff_dir, effective_worktrees_root, load_config,
+    resolve_config_path, sync_pi_models_json_ex, Config, DependencyMode,
 };
 use crate::deps;
 use crate::git;
 use crate::handoff::{self, HandoffReport, StageRecord, TaskRecord};
+use crate::history::RunSummary;
 use crate::job;
-use crate::sandbox;
+use crate::sandbox::{self, RunResult};
 use chrono::Local;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+// --- run options ---
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions<'a> {
+    pub config_override: Option<&'a Path>,
+    pub agent_override: Option<&'a str>,
+    pub job_override: Option<&'a str>,
+    pub branch_override: Option<&'a str>,
+    pub handoff_override: Option<&'a str>,
+    pub no_model_start: bool,
+    pub shutdown_override: Option<bool>,
+    pub non_interactive: bool,
+    pub json_output: bool,
+}
+
+macro_rules! log_line {
+    ($quiet:expr, $($arg:tt)*) => {
+        if $quiet {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+        }
+    };
+}
 
 // --- interactive helpers ---
 
@@ -62,10 +89,12 @@ fn select_agent(
     agents_dir: &Path,
     extra_agents_dirs: &[String],
     override_name: Option<&str>,
+    non_interactive: bool,
+    quiet: bool,
 ) -> Result<AgentInfo, String> {
     let mut list = agents::list_agents_multi(agents_dir, extra_agents_dirs);
     if list.is_empty() {
-        let _ = agents::sync_packaged_agents(agents_dir, false)?;
+        let _ = agents::sync_packaged_agents_ex(agents_dir, false, quiet)?;
         list = agents::list_agents_multi(agents_dir, extra_agents_dirs);
     }
     if list.is_empty() {
@@ -73,10 +102,19 @@ fn select_agent(
     }
 
     if let Some(name) = override_name {
-        return list
-            .into_iter()
-            .find(|a| a.name.eq_ignore_ascii_case(name.trim()))
-            .ok_or_else(|| format!("Agent '{name}' not found in {}", agents_dir.display()));
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return list
+                .into_iter()
+                .find(|a| a.name.eq_ignore_ascii_case(trimmed))
+                .ok_or_else(|| format!("Agent '{name}' not found in {}", agents_dir.display()));
+        }
+    }
+
+    if non_interactive {
+        return Err(
+            "Missing required --agent flag in non-interactive mode.".to_string(),
+        );
     }
 
     println!("\n=== SELECT AGENT ===");
@@ -166,13 +204,13 @@ pub fn check_model_health(cfg: &Config) -> Result<(), String> {
     Err("Model server is not reachable.".to_string())
 }
 
-fn schedule_shutdown(delay_secs: u64) {
+fn schedule_shutdown(delay_secs: u64, quiet: bool) {
     let status = Command::new("shutdown")
         .args(["/s", "/t", &delay_secs.to_string()])
         .status();
     match status {
         Ok(s) if s.success() => {
-            println!("System shutdown scheduled in {delay_secs}s. Cancel with: shutdown /a");
+            log_line!(quiet, "System shutdown scheduled in {delay_secs}s. Cancel with: shutdown /a");
         }
         _ => {
             eprintln!("WARNING: Failed to schedule system shutdown.");
@@ -180,7 +218,7 @@ fn schedule_shutdown(delay_secs: u64) {
     }
 }
 
-fn ensure_model_ready(cfg: &Config, skip: bool) -> Result<String, String> {
+fn ensure_model_ready(cfg: &Config, skip: bool, quiet: bool) -> Result<String, String> {
     if skip {
         return Ok("skipped_by_flag".to_string());
     }
@@ -189,7 +227,7 @@ fn ensure_model_ready(cfg: &Config, skip: bool) -> Result<String, String> {
         return Ok("health_check_skipped".to_string());
     }
     if probe_health(health_url) {
-        println!("Model server already running at {}", cfg.model_base_url);
+        log_line!(quiet, "Model server already running at {}", cfg.model_base_url);
         return Ok("already_running".to_string());
     }
     let loader = cfg.model_load_bat.trim();
@@ -203,7 +241,7 @@ fn ensure_model_ready(cfg: &Config, skip: bool) -> Result<String, String> {
         return Err(format!("Model loader not found: {}", loader_path.display()));
     }
 
-    println!("Launching model loader: {}", loader_path.display());
+    log_line!(quiet, "Launching model loader: {}", loader_path.display());
     let work_dir = loader_path
         .parent()
         .map(|p| p.to_string_lossy().to_string())
@@ -223,18 +261,36 @@ fn ensure_model_ready(cfg: &Config, skip: bool) -> Result<String, String> {
 
     let timeout = Duration::from_secs(cfg.model_start_timeout);
     let start = Instant::now();
-    print!("Waiting for model server");
-    let _ = io::stdout().flush();
+    if !quiet {
+        print!("Waiting for model server");
+        let _ = io::stdout().flush();
+    } else {
+        eprint!("Waiting for model server");
+        let _ = io::stderr().flush();
+    }
     while start.elapsed() < timeout {
         if probe_health(health_url) {
-            println!("\nModel server ready at {}", cfg.model_base_url);
+            if !quiet {
+                println!("\nModel server ready at {}", cfg.model_base_url);
+            } else {
+                eprintln!("\nModel server ready at {}", cfg.model_base_url);
+            }
             return Ok("started_by_orchestrator".to_string());
         }
-        print!(".");
-        let _ = io::stdout().flush();
+        if !quiet {
+            print!(".");
+            let _ = io::stdout().flush();
+        } else {
+            eprint!(".");
+            let _ = io::stderr().flush();
+        }
         thread::sleep(Duration::from_secs(2));
     }
-    println!();
+    if !quiet {
+        println!();
+    } else {
+        eprintln!();
+    }
     Err(format!(
         "Model server startup timed out after {}s.",
         cfg.model_start_timeout
@@ -264,30 +320,30 @@ fn allocate_run_dir(logs_root: &Path, job_name: &str) -> Result<(u32, PathBuf), 
 
 // --- orchestration ---
 
-pub fn run_job(
-    config_override: Option<&Path>,
-    agent_override: Option<&str>,
-    job_override: Option<&str>,
-    branch_override: Option<&str>,
-    handoff_override: Option<&str>,
-    no_model_start: bool,
-    shutdown_override: Option<bool>,
-) -> Result<(), String> {
-    let tc = deps::ensure_dependencies(false)?;
-    let cfg_path = resolve_config_path(config_override)?;
-    let cfg = load_config(&cfg_path)?;
-    sync_pi_models_json(&cfg)?;
+pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
+    let quiet = opts.json_output;
+    let non_interactive = opts.non_interactive || opts.json_output;
 
-    let model_status = ensure_model_ready(&cfg, no_model_start)?;
+    let tc = deps::ensure_dependencies_ex(false, quiet)?;
+    let cfg_path = resolve_config_path(opts.config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    sync_pi_models_json_ex(&cfg, quiet)?;
+
+    let model_status = ensure_model_ready(&cfg, opts.no_model_start, quiet)?;
     let agent = select_agent(
         Path::new(&cfg.agents_dir),
         &cfg.extra_agents_dirs,
-        agent_override,
+        opts.agent_override,
+        non_interactive,
+        quiet,
     )?;
     let profile = agents::resolve_profile(&cfg, &agent);
 
-    let job_input = match job_override {
+    let job_input = match opts.job_override {
         Some(j) if !j.trim().is_empty() => j.to_string(),
+        _ if non_interactive => {
+            return Err("Missing required job name or path in non-interactive mode.".to_string());
+        }
         _ => prompt_line("\nEnter job name (in jobs dir) or full job folder / job.json path"),
     };
     let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
@@ -295,17 +351,29 @@ pub fn run_job(
 
     let _current_branch = git::verify_clean_repo(&tc.git, &loaded.project_dir)?;
 
-    let branch_input = match (branch_override, loaded.base_branch.as_deref()) {
+    let cfg_branch = (!cfg.base_branch.trim().is_empty()).then_some(cfg.base_branch.as_str());
+    let branch_input = match (opts.branch_override, loaded.base_branch.as_deref()) {
         (Some(b), _) if !b.trim().is_empty() => Some(b.to_string()),
         (_, Some(b)) if !b.trim().is_empty() => Some(b.to_string()),
-        _ => Some(prompt_line_default("Base branch", "main")),
+        _ if non_interactive => cfg_branch.map(str::to_string),
+        _ => {
+            let default_branch = cfg_branch.unwrap_or("main");
+            Some(prompt_line_default("Base branch", default_branch))
+        }
     };
-    let base_branch = effective_base_branch(loaded.base_branch.as_deref(), branch_input.as_deref());
+    let base_branch = effective_base_branch(
+        cfg_branch,
+        loaded.base_branch.as_deref(),
+        branch_input.as_deref(),
+    );
 
-    let default_handoff = loaded.job_dir.join("hand off");
-    let handoff_input = match (handoff_override, loaded.handoff_dir.as_deref()) {
+    let cfg_handoff = (!cfg.handoff_dir.trim().is_empty()).then_some(cfg.handoff_dir.as_str());
+    let default_handoff =
+        effective_handoff_dir(&loaded.job_dir, cfg_handoff, loaded.handoff_dir.as_deref(), None);
+    let handoff_input = match (opts.handoff_override, loaded.handoff_dir.as_deref()) {
         (Some(h), _) if !h.trim().is_empty() => Some(h.to_string()),
         (_, Some(h)) if !h.trim().is_empty() => Some(h.to_string()),
+        _ if non_interactive => cfg_handoff.map(str::to_string),
         _ => {
             let val = prompt_line_default(
                 "Handoff directory (empty = job folder)",
@@ -314,17 +382,24 @@ pub fn run_job(
             Some(val)
         }
     };
-    let handoff_dir = effective_handoff_dir(&loaded.job_dir, handoff_input.as_deref());
+    let handoff_dir = effective_handoff_dir(
+        &loaded.job_dir,
+        cfg_handoff,
+        loaded.handoff_dir.as_deref(),
+        handoff_input.as_deref(),
+    );
 
-    let shutdown_after = match shutdown_override {
+    let shutdown_after = match opts.shutdown_override {
         Some(v) => v,
+        None if non_interactive => false,
         None => prompt_yes_no("Shut down system in 300s after job completes?", false),
     };
 
     let dep_mode = loaded.dependency_mode.unwrap_or(cfg.dependency_mode);
     let task_timeout = Duration::from_secs(loaded.task_timeout_secs.unwrap_or(cfg.task_timeout_secs));
     let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
-    let worktrees_root = run_log_dir.join("worktrees");
+    let (worktrees_root, effective_root_sandbox) =
+        effective_worktrees_root(&cfg, &loaded.name, run_number, &run_log_dir);
 
     let job_branch = git::create_job_branch(
         &tc.git,
@@ -334,15 +409,27 @@ pub fn run_job(
         run_number,
     )?;
 
-    println!("\n=== RUN INITIALIZED ===");
-    println!("Job:          {}", loaded.name);
-    println!("Run:          {}", run_number);
-    println!("Agent:        {}", agent.name);
-    println!("Base branch:  {}", base_branch);
-    println!("Job branch:   {}", job_branch);
-    println!("Handoff dir:  {}", git::strip_win_prefix(&handoff_dir).display());
-    println!("Dep mode:     {:?}", dep_mode);
-    println!("Tasks:        {}", loaded.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(" -> "));
+    log_line!(quiet, "\n=== RUN INITIALIZED ===");
+    log_line!(quiet, "Job:          {}", loaded.name);
+    log_line!(quiet, "Run:          {}", run_number);
+    log_line!(quiet, "Agent:        {}", agent.name);
+    log_line!(quiet, "Base branch:  {}", base_branch);
+    log_line!(quiet, "Job branch:   {}", job_branch);
+    if !effective_root_sandbox.is_empty() {
+        log_line!(quiet, "Root sandbox: {}", effective_root_sandbox);
+    }
+    log_line!(quiet, "Handoff dir:  {}", git::strip_win_prefix(&handoff_dir).display());
+    log_line!(quiet, "Dep mode:     {:?}", dep_mode);
+    log_line!(
+        quiet,
+        "Tasks:        {}",
+        loaded
+            .tasks
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    );
 
     let pi_invocation = deps::resolve_pi_invocation(&tc);
     let agents_md = agent.dir.join("AGENTS.md");
@@ -351,7 +438,7 @@ pub fn run_job(
     let mut setup_stage = None;
     let mut setup_failed = false;
     if let Some(ref cmd_str) = loaded.setup_cmd {
-        println!("\n--- SETUP: {cmd_str} ---");
+        log_line!(quiet, "\n--- SETUP: {cmd_str} ---");
         let s_dir = run_log_dir.join("stages").join("setup");
         let res = sandbox::run_powershell_cmd(
             cmd_str,
@@ -361,7 +448,8 @@ pub fn run_job(
             &s_dir.join("stderr.log"),
         )?;
         setup_failed = !res.success();
-        println!(
+        log_line!(
+            quiet,
             "Setup result: {}",
             if setup_failed { "FAILED" } else { "OK" }
         );
@@ -371,10 +459,68 @@ pub fn run_job(
         });
     }
 
+    let tasks_with_dependents: HashSet<String> = loaded
+        .tasks
+        .iter()
+        .filter_map(|t| t.depends_on.clone())
+        .collect();
+    let mut task_outcomes: BTreeMap<String, (String, bool)> = BTreeMap::new();
+
     let mut task_records = Vec::new();
     if !setup_failed {
         for task in &loaded.tasks {
-            println!("\n=== TASK: {} ===", task.name);
+            log_line!(quiet, "\n=== TASK: {} ===", task.name);
+            let base_ref = if let Some(ref dep_name) = task.depends_on {
+                match task_outcomes.get(dep_name) {
+                    Some((dep_branch, true)) => {
+                        if dep_mode == DependencyMode::DependentAutoMerge {
+                            job_branch.clone()
+                        } else {
+                            dep_branch.clone()
+                        }
+                    }
+                    _ => {
+                        let note = format!(
+                            "Blocked: dependency '{dep_name}' did not complete cleanly and securely."
+                        );
+                        log_line!(quiet, "Task '{}' skipped: {note}", task.name);
+                        task_outcomes.insert(task.name.clone(), (String::new(), false));
+                        task_records.push(TaskRecord {
+                            name: task.name.clone(),
+                            branch: String::new(),
+                            worktree: PathBuf::new(),
+                            write_bounds: task.write_bounds.clone(),
+                            depends_on: task.depends_on.clone(),
+                            merge_note: Some(note),
+                            merge_failed: true,
+                            skipped: true,
+                            run_result: RunResult {
+                                exit_code: None,
+                                timed_out: false,
+                                duration_secs: 0,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                            },
+                            audit: TaskAudit {
+                                secure: true,
+                                worker_status: "BLOCKED".to_string(),
+                                last_message: String::new(),
+                                out_of_bounds_files: Vec::new(),
+                                out_of_repo_refs: Vec::new(),
+                                branch_tampered: false,
+                                head_tampered: false,
+                                changed_files: Vec::new(),
+                            },
+                            test_result: None,
+                            diff_stat: String::new(),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                job_branch.clone()
+            };
+
             let task_log_dir = run_log_dir.join("tasks").join(&task.name);
             let session_dir = task_log_dir.join("session");
             let events_path = task_log_dir.join("events.jsonl");
@@ -387,11 +533,13 @@ pub fn run_job(
                 &loaded.project_dir,
                 &worktrees_root,
                 &job_branch,
+                &base_ref,
                 &task.name,
                 run_number,
             )?;
-            println!("Branch:   {task_branch}");
-            println!("Worktree: {}", git::strip_win_prefix(&wt_dir).display());
+            log_line!(quiet, "Base ref: {base_ref}");
+            log_line!(quiet, "Branch:   {task_branch}");
+            log_line!(quiet, "Worktree: {}", git::strip_win_prefix(&wt_dir).display());
 
             let before = git::snapshot_worktree(&tc.git, &wt_dir)?;
             let run_result = sandbox::run_pi_task(
@@ -424,7 +572,7 @@ pub fn run_job(
             let diff_stat = git::diff_stat(&tc.git, &wt_dir);
 
             let test_result = if let Some(ref test_cmd) = loaded.test_cmd {
-                println!("Running test_cmd for '{}'...", task.name);
+                log_line!(quiet, "Running test_cmd for '{}'...", task.name);
                 Some(sandbox::run_powershell_cmd(
                     test_cmd,
                     &wt_dir,
@@ -436,21 +584,55 @@ pub fn run_job(
                 None
             };
 
-            let merge_note = git::handle_dependent_merge_dummy(
+            let process_ok = run_result.success();
+            let test_ok = test_result.as_ref().map(|r| r.success()).unwrap_or(true);
+            let worker_ok = !matches!(task_audit.worker_status.as_str(), "FAIL" | "BLOCKED");
+            let eligible = process_ok && test_ok && task_audit.secure && worker_ok;
+            let ineligible_reason = if !process_ok {
+                "task process failed or timed out"
+            } else if !test_ok {
+                "test_cmd failed"
+            } else if !task_audit.secure {
+                "security audit flagged UNSECURE changes"
+            } else if !worker_ok {
+                "worker reported FAIL or BLOCKED"
+            } else {
+                ""
+            };
+
+            let has_dependents = tasks_with_dependents.contains(&task.name);
+            let merge_outcome = git::finalize_task_dependency(
                 &tc.git,
                 &loaded.project_dir,
+                &worktrees_root,
                 &job_branch,
                 &task_branch,
+                &wt_dir,
+                &loaded.name,
+                &task.name,
+                run_number,
                 dep_mode,
-                task.depends_on.as_deref(),
+                has_dependents,
+                eligible,
+                ineligible_reason,
             );
+            let merge_failed = merge_outcome.as_ref().map(|m| m.failed).unwrap_or(false);
+            let merge_note = merge_outcome.map(|m| m.note);
+            if let Some(ref note) = merge_note {
+                log_line!(quiet, "Dependency: {note}");
+            }
 
-            println!(
-                "Task '{}' finished: process={} worker={} security={}",
+            let ready_for_dependents = eligible && !merge_failed;
+            task_outcomes.insert(task.name.clone(), (task_branch.clone(), ready_for_dependents));
+
+            log_line!(
+                quiet,
+                "Task '{}' finished: process={} worker={} security={}{}",
                 task.name,
-                if run_result.success() { "ok" } else { "failed" },
+                if process_ok { "ok" } else { "failed" },
                 task_audit.worker_status,
-                if task_audit.secure { "SECURE" } else { "UNSECURE" }
+                if task_audit.secure { "SECURE" } else { "UNSECURE" },
+                if merge_failed { " merge=FAILED" } else { "" }
             );
 
             task_records.push(TaskRecord {
@@ -460,6 +642,8 @@ pub fn run_job(
                 write_bounds: task.write_bounds.clone(),
                 depends_on: task.depends_on.clone(),
                 merge_note,
+                merge_failed,
+                skipped: false,
                 run_result,
                 audit: task_audit,
                 test_result,
@@ -476,7 +660,7 @@ pub fn run_job(
         model_base_url: cfg.model_base_url,
         model_status,
         project_dir: loaded.project_dir,
-        root_sandbox_dir: String::new(),
+        root_sandbox_dir: effective_root_sandbox,
         base_branch,
         job_branch,
         dependency_mode: dep_mode,
@@ -485,14 +669,16 @@ pub fn run_job(
         tasks: task_records,
     };
 
-    let (handoff_path, handoff_copy) = handoff::write_handoff(&handoff_dir, &run_log_dir, &report)?;
+    let (handoff_path, handoff_copy, summary) =
+        handoff::write_handoff(&handoff_dir, &run_log_dir, &report)?;
 
-    println!("\n=== JOB FINISHED ===");
-    println!("Handoff:      {}", git::strip_win_prefix(&handoff_path).display());
-    println!("Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
+    log_line!(quiet, "\n=== JOB FINISHED ===");
+    log_line!(quiet, "Status:       {} (exit {})", summary.overall_status, summary.exit_code);
+    log_line!(quiet, "Handoff:      {}", git::strip_win_prefix(&handoff_path).display());
+    log_line!(quiet, "Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
 
     if shutdown_after {
-        schedule_shutdown(300);
+        schedule_shutdown(300, quiet);
     }
-    Ok(())
+    Ok(summary)
 }

@@ -214,10 +214,6 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     }
     if cfg.agent_profiles.is_empty() {
         cfg.agent_profiles = default_agent_profiles();
-    } else {
-        for (name, profile) in default_agent_profiles() {
-            cfg.agent_profiles.entry(name).or_insert(profile);
-        }
     }
 
     Ok(cfg)
@@ -256,40 +252,65 @@ pub fn derive_health_url(base_url: &str) -> String {
     format!("{scheme}://{host_port}/health")
 }
 
-pub fn effective_handoff_dir(job_dir: &Path, job_override: Option<&str>) -> PathBuf {
-    if let Some(raw) = job_override {
-        let trimmed = raw.trim().trim_matches('"');
-        if !trimmed.is_empty() {
-            let configured = PathBuf::from(trimmed);
-            let is_named_handoff = configured
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("hand off"))
-                .unwrap_or(false);
-            return if is_named_handoff {
-                configured
-            } else {
-                configured.join("hand off")
-            };
+pub fn effective_handoff_dir(
+    job_dir: &Path,
+    cfg_default: Option<&str>,
+    job_override: Option<&str>,
+    cli_override: Option<&str>,
+) -> PathBuf {
+    for candidate in [cli_override, job_override, cfg_default] {
+        if let Some(raw) = candidate {
+            let trimmed = raw.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                let configured = PathBuf::from(trimmed);
+                let is_named_handoff = configured
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("hand off"))
+                    .unwrap_or(false);
+                return if is_named_handoff {
+                    configured
+                } else {
+                    configured.join("hand off")
+                };
+            }
         }
     }
     job_dir.join("hand off")
 }
 
-pub fn effective_base_branch(job_override: Option<&str>, cli_or_prompt: Option<&str>) -> String {
-    if let Some(branch) = cli_or_prompt {
-        let trimmed = branch.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(branch) = job_override {
-        let trimmed = branch.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+pub fn effective_base_branch(
+    cfg_default: Option<&str>,
+    job_override: Option<&str>,
+    cli_override: Option<&str>,
+) -> String {
+    for candidate in [cli_override, job_override, cfg_default] {
+        if let Some(branch) = candidate {
+            let trimmed = branch.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
     }
     "main".to_string()
+}
+
+pub fn effective_worktrees_root(
+    cfg: &Config,
+    job_name: &str,
+    run_number: u32,
+    run_log_dir: &Path,
+) -> (PathBuf, String) {
+    let trimmed = cfg.root_sandbox_dir.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        let root = PathBuf::from(trimmed)
+            .join(job_name)
+            .join(format!("run-{run_number}"))
+            .join("worktrees");
+        (root, trimmed.to_string())
+    } else {
+        (run_log_dir.join("worktrees"), String::new())
+    }
 }
 
 // --- config editing ---
@@ -305,6 +326,23 @@ pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("model_api_key:       {}", cfg.model_api_key);
     println!("model_start_timeout: {}", cfg.model_start_timeout);
     println!("task_timeout_secs:   {}", cfg.task_timeout_secs);
+    println!(
+        "root_sandbox_dir:    {}",
+        if cfg.root_sandbox_dir.trim().is_empty() {
+            "(default: run log dir)"
+        } else {
+            &cfg.root_sandbox_dir
+        }
+    );
+    println!(
+        "handoff_dir:         {}",
+        if cfg.handoff_dir.trim().is_empty() {
+            "(default: job folder)"
+        } else {
+            &cfg.handoff_dir
+        }
+    );
+    println!("base_branch:         {}", cfg.base_branch);
     println!(
         "dependency_mode:     {}",
         match cfg.dependency_mode {
@@ -324,6 +362,121 @@ pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("skills_dir:          {}", cfg.skills_dir);
     println!("jobs_dir:            {}", cfg.jobs_dir);
     println!("logs_dir:            {}", cfg.logs_dir);
+    let profile_names: Vec<&str> = cfg.agent_profiles.keys().map(String::as_str).collect();
+    println!(
+        "agent_profiles:      {}",
+        if profile_names.is_empty() {
+            "(none)".to_string()
+        } else {
+            profile_names.join(", ")
+        }
+    );
+}
+
+pub fn parse_csv_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed == "-" {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn upsert_agent_profile(
+    cfg: &mut Config,
+    raw_name: &str,
+    tools: Option<&str>,
+    exclude_tools: Option<&str>,
+    extensions: Option<&str>,
+    skills: Option<&str>,
+) -> Result<String, String> {
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return Err("Agent profile name cannot be empty.".to_string());
+    }
+    let entry = cfg.agent_profiles.entry(name.clone()).or_default();
+    if let Some(v) = tools {
+        entry.tools = parse_csv_list(v);
+    }
+    if let Some(v) = exclude_tools {
+        entry.exclude_tools = parse_csv_list(v);
+    }
+    if let Some(v) = extensions {
+        entry.extensions = parse_csv_list(v);
+    }
+    if let Some(v) = skills {
+        entry.skills = parse_csv_list(v);
+    }
+    Ok(name)
+}
+
+pub fn remove_agent_profile(cfg: &mut Config, raw_name: &str) -> Result<bool, String> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("Agent profile name cannot be empty.".to_string());
+    }
+    Ok(cfg.agent_profiles.remove(name).is_some())
+}
+
+pub fn print_agent_profiles(cfg: &Config) {
+    if cfg.agent_profiles.is_empty() {
+        println!("No agent profiles configured.");
+        return;
+    }
+    for (name, profile) in &cfg.agent_profiles {
+        println!(
+            "{name}: tools=[{}] exclude_tools=[{}] extensions=[{}] skills=[{}]",
+            profile.tools.join(", "),
+            profile.exclude_tools.join(", "),
+            profile.extensions.join(", "),
+            profile.skills.join(", ")
+        );
+    }
+}
+
+pub fn print_agent_profile(cfg: &Config, raw_name: &str) -> Result<(), String> {
+    let name = raw_name.trim();
+    let profile = cfg
+        .agent_profiles
+        .get(name)
+        .ok_or_else(|| format!("Agent profile '{name}' not found."))?;
+    println!("Profile:       {name}");
+    println!(
+        "tools:         {}",
+        if profile.tools.is_empty() {
+            "(default)".to_string()
+        } else {
+            profile.tools.join(", ")
+        }
+    );
+    println!(
+        "exclude_tools: {}",
+        if profile.exclude_tools.is_empty() {
+            "(none)".to_string()
+        } else {
+            profile.exclude_tools.join(", ")
+        }
+    );
+    println!(
+        "extensions:    {}",
+        if profile.extensions.is_empty() {
+            "(none)".to_string()
+        } else {
+            profile.extensions.join(", ")
+        }
+    );
+    println!(
+        "skills:        {}",
+        if profile.skills.is_empty() {
+            "(none)".to_string()
+        } else {
+            profile.skills.join(", ")
+        }
+    );
+    Ok(())
 }
 
 pub fn add_extra_agents_dir(cfg: &mut Config, raw_path: &str) -> Result<String, String> {
@@ -427,6 +580,14 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
             }
             cfg.task_timeout_secs = secs;
         }
+        "root_sandbox_dir" => cfg.root_sandbox_dir = clearable.to_string(),
+        "handoff_dir" => cfg.handoff_dir = clearable.to_string(),
+        "base_branch" => {
+            if val.is_empty() {
+                return Err("base_branch cannot be empty.".to_string());
+            }
+            cfg.base_branch = val.to_string();
+        }
         "dependency_mode" => match val.to_ascii_lowercase().as_str() {
             "separate" => cfg.dependency_mode = DependencyMode::Separate,
             "dependent_auto_merge" => cfg.dependency_mode = DependencyMode::DependentAutoMerge,
@@ -462,7 +623,7 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
         }
         other => {
             return Err(format!(
-                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, dependency_mode, jobs_dir, agents_dir, logs_dir"
+                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir"
             ));
         }
     }
@@ -473,6 +634,10 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
 // --- pi models sync ---
 
 pub fn sync_pi_models_json(cfg: &Config) -> Result<(), String> {
+    sync_pi_models_json_ex(cfg, false)
+}
+
+pub fn sync_pi_models_json_ex(cfg: &Config, quiet: bool) -> Result<(), String> {
     let base_url = cfg.model_base_url.trim();
     let model_name = cfg.model_name.trim();
     if base_url.is_empty() || model_name.is_empty() {
@@ -527,7 +692,139 @@ pub fn sync_pi_models_json(cfg: &Config) -> Result<(), String> {
     if !unchanged {
         fs::write(&models_path, desired)
             .map_err(|e| format!("Failed to write {}: {e}", models_path.display()))?;
-        println!("Synced Pi provider config: {}", models_path.display());
+        if !quiet {
+            println!("Synced Pi provider config: {}", models_path.display());
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            model_provider: default_provider(),
+            model_name: "test-model".to_string(),
+            model_api: default_api(),
+            model_base_url: default_base_url(),
+            model_health_url: default_health_url(),
+            model_api_key: default_api_key(),
+            model_load_bat: String::new(),
+            model_start_timeout: default_model_timeout(),
+            task_timeout_secs: default_task_timeout(),
+            root_sandbox_dir: String::new(),
+            handoff_dir: String::new(),
+            base_branch: default_base_branch(),
+            dependency_mode: DependencyMode::Separate,
+            agents_dir: "agents".to_string(),
+            extra_agents_dirs: Vec::new(),
+            skills_dir: "skills".to_string(),
+            base_dir: "base".to_string(),
+            jobs_dir: "jobs".to_string(),
+            logs_dir: "logs".to_string(),
+            agent_profiles: default_agent_profiles(),
+        }
+    }
+
+    #[test]
+    fn update_config_supports_step1_keys_and_error_lists_all() {
+        let mut cfg = test_config();
+
+        update_config_value(&mut cfg, "root_sandbox_dir", r"C:\sandbox").unwrap();
+        assert_eq!(cfg.root_sandbox_dir, r"C:\sandbox");
+        update_config_value(&mut cfg, "root_sandbox_dir", "-").unwrap();
+        assert_eq!(cfg.root_sandbox_dir, "");
+
+        update_config_value(&mut cfg, "handoff_dir", r"C:\handoffs").unwrap();
+        assert_eq!(cfg.handoff_dir, r"C:\handoffs");
+        update_config_value(&mut cfg, "handoff_dir", "-").unwrap();
+        assert_eq!(cfg.handoff_dir, "");
+
+        update_config_value(&mut cfg, "base_branch", "develop").unwrap();
+        assert_eq!(cfg.base_branch, "develop");
+        assert!(update_config_value(&mut cfg, "base_branch", "").is_err());
+
+        let err = update_config_value(&mut cfg, "not_a_real_key", "x").unwrap_err();
+        for key in ["skills_dir", "root_sandbox_dir", "handoff_dir", "base_branch"] {
+            assert!(err.contains(key), "missing {key} in error: {err}");
+        }
+    }
+
+    #[test]
+    fn precedence_helpers_respect_cli_job_config_default() {
+        assert_eq!(
+            effective_base_branch(Some("cfg-branch"), Some("job-branch"), Some("cli-branch")),
+            "cli-branch"
+        );
+        assert_eq!(
+            effective_base_branch(Some("cfg-branch"), Some("job-branch"), None),
+            "job-branch"
+        );
+        assert_eq!(
+            effective_base_branch(Some("cfg-branch"), None, None),
+            "cfg-branch"
+        );
+        assert_eq!(effective_base_branch(None, None, None), "main");
+
+        let job_dir = Path::new(r"C:\jobs\demo");
+        assert_eq!(
+            effective_handoff_dir(job_dir, Some(r"C:\cfg"), Some(r"C:\job"), Some(r"C:\cli")),
+            PathBuf::from(r"C:\cli\hand off")
+        );
+        assert_eq!(
+            effective_handoff_dir(job_dir, Some(r"C:\cfg"), Some(r"C:\job\hand off"), None),
+            PathBuf::from(r"C:\job\hand off")
+        );
+        assert_eq!(
+            effective_handoff_dir(job_dir, Some(r"C:\cfg"), None, None),
+            PathBuf::from(r"C:\cfg\hand off")
+        );
+        assert_eq!(
+            effective_handoff_dir(job_dir, None, None, None),
+            job_dir.join("hand off")
+        );
+    }
+
+    #[test]
+    fn worktrees_root_uses_root_sandbox_dir_when_set() {
+        let mut cfg = test_config();
+        let log_dir = Path::new(r"C:\logs\demo\1");
+        let (default_root, effective) = effective_worktrees_root(&cfg, "demo", 1, log_dir);
+        assert_eq!(default_root, log_dir.join("worktrees"));
+        assert_eq!(effective, "");
+
+        cfg.root_sandbox_dir = r"C:\sandbox".to_string();
+        let (sandbox_root, effective) = effective_worktrees_root(&cfg, "demo", 2, log_dir);
+        assert_eq!(
+            sandbox_root,
+            PathBuf::from(r"C:\sandbox").join("demo").join("run-2").join("worktrees")
+        );
+        assert_eq!(effective, r"C:\sandbox");
+    }
+
+    #[test]
+    fn agent_profile_crud_roundtrip() {
+        let mut cfg = test_config();
+        upsert_agent_profile(
+            &mut cfg,
+            "reviewer",
+            Some("read, grep"),
+            Some("edit, write"),
+            None,
+            Some("skills/a.md"),
+        )
+        .unwrap();
+        let p = cfg.agent_profiles.get("reviewer").unwrap();
+        assert_eq!(p.tools, vec!["read", "grep"]);
+        assert_eq!(p.exclude_tools, vec!["edit", "write"]);
+        assert_eq!(p.skills, vec!["skills/a.md"]);
+
+        upsert_agent_profile(&mut cfg, "reviewer", Some("-"), None, None, None).unwrap();
+        assert!(cfg.agent_profiles.get("reviewer").unwrap().tools.is_empty());
+
+        assert!(remove_agent_profile(&mut cfg, "reviewer").unwrap());
+        assert!(!remove_agent_profile(&mut cfg, "reviewer").unwrap());
+    }
 }

@@ -38,6 +38,14 @@ enum Commands {
         skip_install: bool,
     },
     Health,
+    Jobs {
+        #[arg(long)]
+        json: bool,
+    },
+    Agents {
+        #[arg(long)]
+        json: bool,
+    },
     History {
         #[arg(value_name = "INDEX")]
         index: Option<usize>,
@@ -63,6 +71,10 @@ enum Commands {
         shutdown: bool,
         #[arg(long)]
         no_shutdown: bool,
+        #[arg(long, short = 'y', alias = "yes")]
+        non_interactive: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -78,6 +90,32 @@ enum ConfigAction {
     },
     RemoveAgentDir {
         path: String,
+    },
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    List,
+    Show {
+        name: String,
+    },
+    Set {
+        name: String,
+        #[arg(long)]
+        tools: Option<String>,
+        #[arg(long)]
+        exclude_tools: Option<String>,
+        #[arg(long)]
+        extensions: Option<String>,
+        #[arg(long)]
+        skills: Option<String>,
+    },
+    Remove {
+        name: String,
     },
 }
 
@@ -114,7 +152,104 @@ fn handle_config_cli(config_override: Option<&std::path::Path>, action: Option<C
             }
             Ok(())
         }
+        Some(ConfigAction::Profile { action }) => match action {
+            ProfileAction::List => {
+                config::print_agent_profiles(&cfg);
+                Ok(())
+            }
+            ProfileAction::Show { name } => config::print_agent_profile(&cfg, &name),
+            ProfileAction::Set {
+                name,
+                tools,
+                exclude_tools,
+                extensions,
+                skills,
+            } => {
+                let updated = config::upsert_agent_profile(
+                    &mut cfg,
+                    &name,
+                    tools.as_deref(),
+                    exclude_tools.as_deref(),
+                    extensions.as_deref(),
+                    skills.as_deref(),
+                )?;
+                config::save_config(&cfg_path, &cfg)?;
+                println!("Updated agent profile '{updated}'.");
+                Ok(())
+            }
+            ProfileAction::Remove { name } => {
+                if config::remove_agent_profile(&mut cfg, &name)? {
+                    config::save_config(&cfg_path, &cfg)?;
+                    println!("Removed agent profile '{name}'.");
+                } else {
+                    println!("Agent profile not found: {name}");
+                }
+                Ok(())
+            }
+        },
     }
+}
+
+fn handle_jobs_cli(config_override: Option<&std::path::Path>, json: bool) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let jobs = job::list_jobs(std::path::Path::new(&cfg.jobs_dir));
+    if json {
+        let out = serde_json::json!({
+            "jobs_dir": cfg.jobs_dir,
+            "jobs": jobs,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    println!("Jobs directory: {}", cfg.jobs_dir);
+    if jobs.is_empty() {
+        println!("  (no jobs found)");
+    } else {
+        for name in jobs {
+            println!("  - {name}");
+        }
+    }
+    Ok(())
+}
+
+fn handle_agents_cli(config_override: Option<&std::path::Path>, json: bool) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let list = agents::list_agents_multi(std::path::Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
+    if json {
+        let items: Vec<serde_json::Value> = list
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "name": a.name,
+                    "dir": git::strip_win_prefix(&a.dir).to_string_lossy(),
+                    "has_agents_md": a.has_agents_md,
+                    "skills": a.skill_paths.iter().map(|p| git::strip_win_prefix(p).to_string_lossy().to_string()).collect::<Vec<_>>(),
+                    "summary": a.summary,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "agents_dir": cfg.agents_dir,
+            "extra_agents_dirs": cfg.extra_agents_dirs,
+            "agents": items,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    println!("Base agents directory: {}", cfg.agents_dir);
+    for extra in &cfg.extra_agents_dirs {
+        println!("Extra agents directory: {extra}");
+    }
+    if list.is_empty() {
+        println!("  (no agents found)");
+    } else {
+        for (idx, a) in list.iter().enumerate() {
+            println!("  {}", agents::format_agent_line(idx, a));
+        }
+    }
+    Ok(())
 }
 
 fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<usize>) -> Result<(), String> {
@@ -135,17 +270,14 @@ fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<u
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Some(Commands::CheckDeps { install }) => deps::run_check(install),
-        Some(Commands::Setup { skip_install }) => setup::run_setup(cli.config.as_deref(), skip_install),
-        Some(Commands::Health) => {
-            let res = config::resolve_config_path(cli.config.as_deref())
-                .and_then(|p| config::load_config(&p))
-                .and_then(|cfg| runner::check_model_health(&cfg));
-            res
-        }
-        Some(Commands::History { index }) => handle_history_cli(cli.config.as_deref(), index),
-        Some(Commands::Config { action }) => handle_config_cli(cli.config.as_deref(), action),
+    let json_err_mode = matches!(
+        &cli.command,
+        Some(Commands::Run { json: true, .. })
+            | Some(Commands::Jobs { json: true })
+            | Some(Commands::Agents { json: true })
+    );
+
+    match cli.command {
         Some(Commands::Run {
             job_pos,
             agent,
@@ -155,6 +287,8 @@ fn main() -> ExitCode {
             no_model_start,
             shutdown,
             no_shutdown,
+            non_interactive,
+            json,
         }) => {
             let effective_job = job.or(job_pos);
             let shutdown_override = if shutdown {
@@ -164,24 +298,87 @@ fn main() -> ExitCode {
             } else {
                 None
             };
-            runner::run_job(
-                cli.config.as_deref(),
-                agent.as_deref(),
-                effective_job.as_deref(),
-                branch.as_deref(),
-                handoff.as_deref(),
+            let opts = runner::RunOptions {
+                config_override: cli.config.as_deref(),
+                agent_override: agent.as_deref(),
+                job_override: effective_job.as_deref(),
+                branch_override: branch.as_deref(),
+                handoff_override: handoff.as_deref(),
                 no_model_start,
                 shutdown_override,
-            )
+                non_interactive,
+                json_output: json,
+            };
+            match runner::run_job(&opts) {
+                Ok(summary) => {
+                    if json {
+                        match serde_json::to_string_pretty(&summary) {
+                            Ok(s) => println!("{s}"),
+                            Err(e) => {
+                                let err_obj = serde_json::json!({
+                                    "overall_status": "ERROR",
+                                    "exit_code": history::EXIT_ERROR,
+                                    "error": format!("Failed to serialize summary JSON: {e}"),
+                                });
+                                println!("{err_obj}");
+                                return ExitCode::from(history::EXIT_ERROR);
+                            }
+                        }
+                    }
+                    ExitCode::from(summary.exit_code)
+                }
+                Err(err) => {
+                    if json {
+                        let err_obj = serde_json::json!({
+                            "overall_status": "ERROR",
+                            "exit_code": history::EXIT_ERROR,
+                            "error": err,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&err_obj).unwrap_or_else(|_| err_obj.to_string()));
+                    } else {
+                        eprintln!("ERROR: {err}");
+                    }
+                    ExitCode::from(history::EXIT_ERROR)
+                }
+            }
         }
-        None => shell::run_shell(cli.config.as_deref()),
-    };
+        other => {
+            let result = match other {
+                Some(Commands::CheckDeps { install }) => deps::run_check(install),
+                Some(Commands::Setup { skip_install }) => {
+                    setup::run_setup(cli.config.as_deref(), skip_install)
+                }
+                Some(Commands::Health) => config::resolve_config_path(cli.config.as_deref())
+                    .and_then(|p| config::load_config(&p))
+                    .and_then(|cfg| runner::check_model_health(&cfg)),
+                Some(Commands::Jobs { json }) => handle_jobs_cli(cli.config.as_deref(), json),
+                Some(Commands::Agents { json }) => handle_agents_cli(cli.config.as_deref(), json),
+                Some(Commands::History { index }) => {
+                    handle_history_cli(cli.config.as_deref(), index)
+                }
+                Some(Commands::Config { action }) => {
+                    handle_config_cli(cli.config.as_deref(), action)
+                }
+                Some(Commands::Run { .. }) => unreachable!(),
+                None => shell::run_shell(cli.config.as_deref()),
+            };
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("ERROR: {err}");
-            ExitCode::FAILURE
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    if json_err_mode {
+                        let err_obj = serde_json::json!({
+                            "overall_status": "ERROR",
+                            "exit_code": history::EXIT_ERROR,
+                            "error": err,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&err_obj).unwrap_or_else(|_| err_obj.to_string()));
+                    } else {
+                        eprintln!("ERROR: {err}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

@@ -164,9 +164,19 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
         model_load_bat,
         model_start_timeout: existing.as_ref().map(|c| c.model_start_timeout).unwrap_or(180),
         task_timeout_secs: existing.as_ref().map(|c| c.task_timeout_secs).unwrap_or(600),
-        root_sandbox_dir: String::new(),
-        handoff_dir: String::new(),
-        base_branch: String::new(),
+        root_sandbox_dir: existing
+            .as_ref()
+            .map(|c| c.root_sandbox_dir.clone())
+            .unwrap_or_default(),
+        handoff_dir: existing
+            .as_ref()
+            .map(|c| c.handoff_dir.clone())
+            .unwrap_or_default(),
+        base_branch: existing
+            .as_ref()
+            .map(|c| c.base_branch.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "main".to_string()),
         dependency_mode: existing
             .as_ref()
             .map(|c| c.dependency_mode)

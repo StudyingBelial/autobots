@@ -99,7 +99,7 @@ pub fn create_job_branch(
         job_branch = format!("job/run-{run_number}");
     }
 
-    let out = git_cmd(git_exe, project_dir, &["checkout", "-b", &job_branch, base_branch])?;
+    let out = git_cmd(git_exe, project_dir, &["branch", &job_branch, base_branch])?;
     if !out.success {
         return Err(format!(
             "Failed to create branch '{job_branch}' from '{base_branch}': {}",
@@ -114,6 +114,7 @@ pub fn create_task_worktree(
     project_dir: &Path,
     worktrees_root: &Path,
     job_branch: &str,
+    base_ref: &str,
     task_name: &str,
     run_number: u32,
 ) -> Result<(String, PathBuf), String> {
@@ -131,30 +132,289 @@ pub fn create_task_worktree(
     let out = git_cmd(
         git_exe,
         project_dir,
-        &["worktree", "add", "-b", &task_branch, &wt_str, job_branch],
+        &["worktree", "add", "-b", &task_branch, &wt_str, base_ref],
     )?;
     if !out.success {
         return Err(format!(
-            "Failed to create worktree for task '{task_name}' on branch '{task_branch}': {}",
+            "Failed to create worktree for task '{task_name}' on branch '{task_branch}' from '{base_ref}': {}",
             out.stderr
         ));
     }
     Ok((task_branch, wt_dir))
 }
 
-pub fn handle_dependent_merge_dummy(
-    _git_exe: &Path,
-    _project_dir: &Path,
-    _job_branch: &str,
-    _task_branch: &str,
+#[derive(Debug, Clone)]
+pub struct MergeOutcome {
+    pub committed: bool,
+    pub merged: bool,
+    pub failed: bool,
+    pub note: String,
+}
+
+fn has_git_identity(git_exe: &Path, cwd: &Path) -> bool {
+    let name_ok = git_cmd(git_exe, cwd, &["config", "--get", "user.name"])
+        .map(|o| o.success && !o.stdout.trim().is_empty())
+        .unwrap_or(false);
+    let email_ok = git_cmd(git_exe, cwd, &["config", "--get", "user.email"])
+        .map(|o| o.success && !o.stdout.trim().is_empty())
+        .unwrap_or(false);
+    name_ok && email_ok
+}
+
+pub fn commit_worktree_changes(
+    git_exe: &Path,
+    wt_dir: &Path,
+    message: &str,
+) -> Result<bool, String> {
+    let status = git_cmd(git_exe, wt_dir, &["status", "--porcelain", "-uall"])?;
+    if !status.success {
+        return Err(format!("git status failed in {}: {}", wt_dir.display(), status.stderr));
+    }
+    if status.stdout.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let add = git_cmd(git_exe, wt_dir, &["add", "-A"])?;
+    if !add.success {
+        return Err(format!("git add -A failed in {}: {}", wt_dir.display(), add.stderr));
+    }
+
+    let commit = if has_git_identity(git_exe, wt_dir) {
+        git_cmd(git_exe, wt_dir, &["commit", "-m", message])?
+    } else {
+        git_cmd(
+            git_exe,
+            wt_dir,
+            &[
+                "-c",
+                "user.name=automationjob",
+                "-c",
+                "user.email=automationjob@local",
+                "commit",
+                "-m",
+                message,
+            ],
+        )?
+    };
+    if !commit.success {
+        return Err(format!("git commit failed in {}: {}", wt_dir.display(), commit.stderr));
+    }
+    Ok(true)
+}
+
+fn is_ancestor(git_exe: &Path, repo: &Path, maybe_ancestor: &str, target: &str) -> bool {
+    git_cmd(git_exe, repo, &["merge-base", "--is-ancestor", maybe_ancestor, target])
+        .map(|o| o.success)
+        .unwrap_or(false)
+}
+
+pub fn merge_branch_into_job(
+    git_exe: &Path,
+    project_dir: &Path,
+    worktrees_root: &Path,
+    job_branch: &str,
+    task_branch: &str,
+    merge_msg: &str,
+) -> MergeOutcome {
+    if is_ancestor(git_exe, project_dir, task_branch, job_branch) {
+        return MergeOutcome {
+            committed: false,
+            merged: false,
+            failed: false,
+            note: format!("No new commits on '{task_branch}' to merge into '{job_branch}'."),
+        };
+    }
+
+    let merge_wt = worktrees_root.join("_merge");
+    if let Some(parent) = merge_wt.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return MergeOutcome {
+                committed: false,
+                merged: false,
+                failed: true,
+                note: format!("Failed to create merge worktree parent {}: {e}", parent.display()),
+            };
+        }
+    }
+    if merge_wt.exists() {
+        let merge_wt_str = strip_win_prefix(&merge_wt).to_string_lossy().to_string();
+        let _ = git_cmd(git_exe, project_dir, &["worktree", "remove", "--force", &merge_wt_str]);
+        let _ = std::fs::remove_dir_all(&merge_wt);
+        let _ = git_cmd(git_exe, project_dir, &["worktree", "prune"]);
+    }
+
+    let merge_wt_str = strip_win_prefix(&merge_wt).to_string_lossy().to_string();
+    let add_wt = match git_cmd(
+        git_exe,
+        project_dir,
+        &["worktree", "add", &merge_wt_str, job_branch],
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            return MergeOutcome {
+                committed: false,
+                merged: false,
+                failed: true,
+                note: format!("Failed to create temporary merge worktree: {e}"),
+            };
+        }
+    };
+    if !add_wt.success {
+        return MergeOutcome {
+            committed: false,
+            merged: false,
+            failed: true,
+            note: format!(
+                "Failed to attach merge worktree for '{job_branch}': {}",
+                add_wt.stderr
+            ),
+        };
+    }
+
+    let merge_res = if has_git_identity(git_exe, &merge_wt) {
+        git_cmd(
+            git_exe,
+            &merge_wt,
+            &["merge", "--no-ff", "--no-edit", "-m", merge_msg, task_branch],
+        )
+    } else {
+        git_cmd(
+            git_exe,
+            &merge_wt,
+            &[
+                "-c",
+                "user.name=automationjob",
+                "-c",
+                "user.email=automationjob@local",
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                merge_msg,
+                task_branch,
+            ],
+        )
+    };
+
+    let outcome = match merge_res {
+        Ok(o) if o.success => MergeOutcome {
+            committed: false,
+            merged: true,
+            failed: false,
+            note: format!("Merged '{task_branch}' into '{job_branch}'."),
+        },
+        Ok(o) => {
+            let conflicts = git_cmd(
+                git_exe,
+                &merge_wt,
+                &["diff", "--name-only", "--diff-filter=U"],
+            )
+            .map(|c| c.stdout.lines().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+            let _ = git_cmd(git_exe, &merge_wt, &["merge", "--abort"]);
+            let detail = if !conflicts.is_empty() {
+                format!("conflicts in: {conflicts}")
+            } else if !o.stderr.is_empty() {
+                o.stderr
+            } else {
+                o.stdout
+            };
+            MergeOutcome {
+                committed: false,
+                merged: false,
+                failed: true,
+                note: format!("Merge conflict merging '{task_branch}' into '{job_branch}': {detail}"),
+            }
+        }
+        Err(e) => {
+            let _ = git_cmd(git_exe, &merge_wt, &["merge", "--abort"]);
+            MergeOutcome {
+                committed: false,
+                merged: false,
+                failed: true,
+                note: format!("Failed to invoke git merge for '{task_branch}': {e}"),
+            }
+        }
+    };
+
+    let _ = git_cmd(
+        git_exe,
+        project_dir,
+        &["worktree", "remove", "--force", &merge_wt_str],
+    );
+    let _ = git_cmd(git_exe, project_dir, &["worktree", "prune"]);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_task_dependency(
+    git_exe: &Path,
+    project_dir: &Path,
+    worktrees_root: &Path,
+    job_branch: &str,
+    task_branch: &str,
+    wt_dir: &Path,
+    job_name: &str,
+    task_name: &str,
+    run_number: u32,
     mode: DependencyMode,
-    depends_on: Option<&str>,
-) -> Option<String> {
-    match (mode, depends_on) {
-        (DependencyMode::DependentAutoMerge, _) | (_, Some(_)) => Some(
-            "dependent_auto_merge is a placeholder stub (no auto-merge executed)".to_string(),
-        ),
-        (DependencyMode::Separate, None) => None,
+    has_dependents: bool,
+    eligible: bool,
+    ineligible_reason: &str,
+) -> Option<MergeOutcome> {
+    let should_merge_into_job = mode == DependencyMode::DependentAutoMerge;
+    if !should_merge_into_job && !has_dependents {
+        return None;
+    }
+
+    if !eligible {
+        return Some(MergeOutcome {
+            committed: false,
+            merged: false,
+            failed: false,
+            note: format!("Not merged/chained: {ineligible_reason}"),
+        });
+    }
+
+    let commit_msg = format!("automationjob: {job_name}/{task_name} (run-{run_number})");
+    let committed = match commit_worktree_changes(git_exe, wt_dir, &commit_msg) {
+        Ok(c) => c,
+        Err(e) => {
+            return Some(MergeOutcome {
+                committed: false,
+                merged: false,
+                failed: true,
+                note: format!("Failed to commit task changes on '{task_branch}': {e}"),
+            });
+        }
+    };
+
+    if should_merge_into_job {
+        let merge_msg = format!("automationjob: merge {task_name} into {job_branch} (run-{run_number})");
+        let mut outcome = merge_branch_into_job(
+            git_exe,
+            project_dir,
+            worktrees_root,
+            job_branch,
+            task_branch,
+            &merge_msg,
+        );
+        outcome.committed = committed;
+        if committed && !outcome.merged && !outcome.failed {
+            outcome.note = format!("Committed changes on '{task_branch}'. {}", outcome.note);
+        }
+        Some(outcome)
+    } else {
+        Some(MergeOutcome {
+            committed,
+            merged: false,
+            failed: false,
+            note: if committed {
+                format!("Committed '{task_branch}' for downstream dependent tasks.")
+            } else {
+                format!("No changes to commit on '{task_branch}'; branch ready for dependents.")
+            },
+        })
     }
 }
 
@@ -223,4 +483,241 @@ pub fn diff_stat(git_exe: &Path, wt_dir: &Path) -> String {
     git_cmd(git_exe, wt_dir, &["diff", "--stat"])
         .map(|o| o.stdout)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("automationjob-{prefix}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn init_repo(repo: &Path) -> PathBuf {
+        let git_exe = PathBuf::from("git");
+        let r = git_cmd(&git_exe, repo, &["init", "-b", "main"]).unwrap();
+        assert!(r.success, "{}", r.stderr);
+        let _ = git_cmd(&git_exe, repo, &["config", "user.name", "Test User"]);
+        let _ = git_cmd(&git_exe, repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(git_cmd(&git_exe, repo, &["add", "-A"]).unwrap().success);
+        assert!(git_cmd(&git_exe, repo, &["commit", "-m", "initial"]).unwrap().success);
+        git_exe
+    }
+
+    fn current_head_branch(git_exe: &Path, repo: &Path) -> String {
+        git_cmd(git_exe, repo, &["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn create_job_branch_does_not_switch_head() {
+        let dir = make_temp_dir("job-branch");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        let job_branch = create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
+        assert_eq!(job_branch, "job/demo");
+        assert!(branch_exists(&git_exe, &repo, "job/demo"));
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependent_auto_merge_chains_changes_without_switching_head() {
+        let dir = make_temp_dir("auto-merge");
+        let repo = dir.join("repo");
+        let wts = dir.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        let job_branch = create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
+        let (t1_branch, t1_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t1", 1).unwrap();
+        fs::write(t1_wt.join("a.txt"), "from t1\n").unwrap();
+
+        let m1 = finalize_task_dependency(
+            &git_exe,
+            &repo,
+            &wts,
+            &job_branch,
+            &t1_branch,
+            &t1_wt,
+            "demo",
+            "t1",
+            1,
+            DependencyMode::DependentAutoMerge,
+            true,
+            true,
+            "",
+        )
+        .unwrap();
+        assert!(m1.committed);
+        assert!(m1.merged);
+        assert!(!m1.failed);
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+        assert!(!repo.join("a.txt").exists());
+
+        let (_t2_branch, t2_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t2", 1).unwrap();
+        assert_eq!(fs::read_to_string(t2_wt.join("a.txt")).unwrap().trim(), "from t1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separate_mode_chains_dependent_without_merging_job_branch() {
+        let dir = make_temp_dir("separate-chain");
+        let repo = dir.join("repo");
+        let wts = dir.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        let job_branch = create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
+        let (t1_branch, t1_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t1", 1).unwrap();
+        fs::write(t1_wt.join("chained.txt"), "task1\n").unwrap();
+
+        let m1 = finalize_task_dependency(
+            &git_exe,
+            &repo,
+            &wts,
+            &job_branch,
+            &t1_branch,
+            &t1_wt,
+            "demo",
+            "t1",
+            1,
+            DependencyMode::Separate,
+            true,
+            true,
+            "",
+        )
+        .unwrap();
+        assert!(m1.committed);
+        assert!(!m1.merged);
+        assert!(!m1.failed);
+
+        // t2 branches from t1_branch -> sees chained.txt
+        let (_t2_branch, t2_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &t1_branch, "t2", 1).unwrap();
+        assert_eq!(fs::read_to_string(t2_wt.join("chained.txt")).unwrap().trim(), "task1");
+
+        // job_branch itself does NOT have chained.txt
+        let (_t3_branch, t3_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t3", 1).unwrap();
+        assert!(!t3_wt.join("chained.txt").exists());
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_conflict_reports_failure_and_aborts_cleanly() {
+        let dir = make_temp_dir("merge-conflict");
+        let repo = dir.join("repo");
+        let wts = dir.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        let job_branch = create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
+        let (t1_branch, t1_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t1", 1).unwrap();
+        let (t2_branch, t2_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t2", 1).unwrap();
+
+        fs::write(t1_wt.join("README.md"), "change from t1\n").unwrap();
+        fs::write(t2_wt.join("README.md"), "change from t2\n").unwrap();
+
+        let m1 = finalize_task_dependency(
+            &git_exe,
+            &repo,
+            &wts,
+            &job_branch,
+            &t1_branch,
+            &t1_wt,
+            "demo",
+            "t1",
+            1,
+            DependencyMode::DependentAutoMerge,
+            false,
+            true,
+            "",
+        )
+        .unwrap();
+        assert!(m1.merged && !m1.failed);
+
+        let m2 = finalize_task_dependency(
+            &git_exe,
+            &repo,
+            &wts,
+            &job_branch,
+            &t2_branch,
+            &t2_wt,
+            "demo",
+            "t2",
+            1,
+            DependencyMode::DependentAutoMerge,
+            false,
+            true,
+            "",
+        )
+        .unwrap();
+        assert!(m2.failed);
+        assert!(m2.note.contains("README.md"), "unexpected note: {}", m2.note);
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+        assert!(!wts.join("_merge").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ineligible_task_is_not_committed_or_merged() {
+        let dir = make_temp_dir("ineligible");
+        let repo = dir.join("repo");
+        let wts = dir.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        let job_branch = create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
+        let (t1_branch, t1_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t1", 1).unwrap();
+        fs::write(t1_wt.join("bad.txt"), "bad\n").unwrap();
+
+        let m1 = finalize_task_dependency(
+            &git_exe,
+            &repo,
+            &wts,
+            &job_branch,
+            &t1_branch,
+            &t1_wt,
+            "demo",
+            "t1",
+            1,
+            DependencyMode::DependentAutoMerge,
+            true,
+            false,
+            "security audit flagged UNSECURE changes",
+        )
+        .unwrap();
+        assert!(!m1.committed);
+        assert!(!m1.merged);
+        assert!(!m1.failed);
+        assert!(m1.note.contains("UNSECURE"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

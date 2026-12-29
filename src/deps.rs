@@ -157,11 +157,19 @@ fn print_version(label: &str, exe: &Path, args: &[&str]) {
 }
 
 pub fn ensure_dependencies(install_missing: bool) -> Result<Toolchain, String> {
-    println!("=== DEPENDENCY CHECK ===");
+    ensure_dependencies_ex(install_missing, false)
+}
+
+pub fn ensure_dependencies_ex(install_missing: bool, quiet: bool) -> Result<Toolchain, String> {
+    if !quiet {
+        println!("=== DEPENDENCY CHECK ===");
+    }
 
     let mut git = locate_git();
     if git.is_none() {
-        println!("  [MISSING] git");
+        if !quiet {
+            println!("  [MISSING] git");
+        }
         if install_missing {
             let _ = try_install_winget("Git.Git");
             git = locate_git();
@@ -170,7 +178,9 @@ pub fn ensure_dependencies(install_missing: bool) -> Result<Toolchain, String> {
 
     let mut node = locate_node();
     if node.is_none() {
-        println!("  [MISSING] node");
+        if !quiet {
+            println!("  [MISSING] node");
+        }
         if install_missing {
             let _ = try_install_winget("OpenJS.NodeJS.LTS");
             node = locate_node();
@@ -185,18 +195,20 @@ pub fn ensure_dependencies(install_missing: bool) -> Result<Toolchain, String> {
             .map(|p| p.join("npm.cmd"))
             .filter(|p| p.is_file());
     }
-    if npm.is_none() {
+    if npm.is_none() && !quiet {
         println!("  [MISSING] npm");
     }
 
     let mut pi = locate_pi();
     if pi.is_none() {
-        println!("  [MISSING] pi");
+        if !quiet {
+            println!("  [MISSING] pi");
+        }
         if install_missing {
             if let Some(ref npm_path) = npm {
                 let _ = try_install_pi(npm_path);
                 pi = locate_pi();
-            } else {
+            } else if !quiet {
                 eprintln!("Cannot install pi before npm/node is available.");
             }
         }
@@ -204,22 +216,30 @@ pub fn ensure_dependencies(install_missing: bool) -> Result<Toolchain, String> {
 
     let mut missing = Vec::new();
     if let Some(ref p) = git {
-        print_version("git", p, &["--version"]);
+        if !quiet {
+            print_version("git", p, &["--version"]);
+        }
     } else {
         missing.push("git");
     }
     if let Some(ref p) = node {
-        print_version("node", p, &["--version"]);
+        if !quiet {
+            print_version("node", p, &["--version"]);
+        }
     } else {
         missing.push("node");
     }
     if let Some(ref p) = npm {
-        print_version("npm", p, &["--version"]);
+        if !quiet {
+            print_version("npm", p, &["--version"]);
+        }
     } else {
         missing.push("npm");
     }
     if let Some(ref p) = pi {
-        print_version("pi", p, &["--version"]);
+        if !quiet {
+            print_version("pi", p, &["--version"]);
+        }
     } else {
         missing.push("pi");
     }

@@ -253,6 +253,14 @@ pub fn list_agents_multi(base_dir: &Path, extra_dirs: &[String]) -> Vec<AgentInf
 }
 
 pub fn sync_packaged_agents(target_dir: &Path, overwrite: bool) -> Result<usize, String> {
+    sync_packaged_agents_ex(target_dir, overwrite, false)
+}
+
+pub fn sync_packaged_agents_ex(
+    target_dir: &Path,
+    overwrite: bool,
+    quiet: bool,
+) -> Result<usize, String> {
     let Some(src_root) = packaged_agents_dir() else {
         return Ok(0);
     };
@@ -265,7 +273,11 @@ pub fn sync_packaged_agents(target_dir: &Path, overwrite: bool) -> Result<usize,
             continue;
         }
         copy_dir_recursive(&agent.dir, &dest)?;
-        println!("  Synced agent: {} -> {}", agent.name, dest.display());
+        if !quiet {
+            println!("  Synced agent: {} -> {}", agent.name, dest.display());
+        } else {
+            eprintln!("  Synced agent: {} -> {}", agent.name, dest.display());
+        }
         synced += 1;
     }
     Ok(synced)
