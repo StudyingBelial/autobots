@@ -80,6 +80,12 @@ fn print_help() {
     println!("      Pre-flight validate manifest, git state, bounds, and agents without running Pi");
     println!("  /status [job_id|job] [--run <n>] [--all] [--compact] [--json]");
     println!("      Inspect active or finished jobs (and compact handoffs)");
+    println!("  /cancel <job_id|job> [--run <n>] [--json]");
+    println!("      Cancel a running or queued job");
+    println!("  /logs <job_id|job> [--run <n>] [--task <name>] [--stream <s>] [--tail <n>] [--json]");
+    println!("      Tail worker, setup, or task logs (events, stderr, test, test-stdout, test-stderr, all)");
+    println!("  /diff <job_id|job> [--run <n>] [--task <name>] [--stat] [--max-lines <n>] [--json]");
+    println!("      Show git diff stat/patch for a job run or task");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
     println!("  /eval [--job <name>] [--agent <name>] [--model <name>] [--prompt-version <v>] [--since <YYYY-MM-DD>] [--limit <n>] [--group-by agent|model|agent-model|all] [--include-reused] [--json]");
@@ -787,6 +793,153 @@ fn handle_status(config_override: Option<&Path>, args: &[String]) -> Result<(), 
     Ok(())
 }
 
+fn handle_cancel(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let logs_root = Path::new(&cfg.logs_dir);
+
+    let mut target: Option<String> = None;
+    let mut run: Option<u32> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+            }
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other => return Err(format!("Unknown /cancel option: {other}")),
+        }
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| "Usage: /cancel <job_id|job> [--run <n>] [--json]".to_string())?;
+    let state = orchestrate::cancel_job(logs_root, &target, run)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+    } else {
+        println!("Cancelled job '{}' (state={}).", state.job_id, state.state);
+    }
+    Ok(())
+}
+
+fn handle_logs(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let logs_root = Path::new(&cfg.logs_dir);
+
+    let mut target: Option<String> = None;
+    let mut run: Option<u32> = None;
+    let mut task: Option<String> = None;
+    let mut stream = String::new();
+    let mut tail: usize = 200;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+            }
+            "--task" => {
+                i += 1;
+                task = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+            }
+            "--stream" => {
+                i += 1;
+                stream = args.get(i).cloned().ok_or_else(|| "Missing value for --stream".to_string())?;
+            }
+            "--tail" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --tail".to_string())?;
+                tail = raw.parse().map_err(|_| "--tail must be a non-negative integer.".to_string())?;
+            }
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other => return Err(format!("Unknown /logs option: {other}")),
+        }
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        "Usage: /logs <job_id|job> [--run <n>] [--task <name>] [--stream <s>] [--tail <n>] [--json]"
+            .to_string()
+    })?;
+    let report = orchestrate::read_job_logs(logs_root, &target, run, task.as_deref(), &stream, tail)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_logs_report(&report);
+    }
+    Ok(())
+}
+
+fn handle_diff(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let logs_root = Path::new(&cfg.logs_dir);
+
+    let mut target: Option<String> = None;
+    let mut run: Option<u32> = None;
+    let mut task: Option<String> = None;
+    let mut stat_only = false;
+    let mut max_lines: usize = 400;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+            }
+            "--task" => {
+                i += 1;
+                task = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+            }
+            "--stat" => stat_only = true,
+            "--max-lines" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --max-lines".to_string())?;
+                max_lines = raw
+                    .parse()
+                    .map_err(|_| "--max-lines must be a non-negative integer.".to_string())?;
+            }
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other => return Err(format!("Unknown /diff option: {other}")),
+        }
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        "Usage: /diff <job_id|job> [--run <n>] [--task <name>] [--stat] [--max-lines <n>] [--json]"
+            .to_string()
+    })?;
+    let report = orchestrate::read_job_diff(
+        &cfg,
+        logs_root,
+        &target,
+        run,
+        task.as_deref(),
+        stat_only,
+        max_lines,
+    )?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_diff_report(&report);
+    }
+    Ok(())
+}
+
 fn handle_health(config_override: Option<&Path>) -> Result<(), String> {
     let cfg_path = resolve_config_path(config_override)?;
     let cfg = load_config(&cfg_path)?;
@@ -1107,8 +1260,11 @@ pub fn run_shell(config_override: Option<&Path>) -> Result<(), String> {
             "init" => handle_init(config_override, args),
             "validate" => handle_validate(config_override, args),
             "status" => handle_status(config_override, args),
+            "cancel" => handle_cancel(config_override, args),
+            "logs" => handle_logs(config_override, args),
+            "diff" => handle_diff(config_override, args),
             "health" => handle_health(config_override),
-            "history" | "logs" | "runs" => handle_history(config_override, args),
+            "history" | "runs" => handle_history(config_override, args),
             "eval" | "stats" => handle_eval(config_override, args),
             "compare" => handle_compare(config_override, args),
             "jobs" => handle_jobs(config_override),

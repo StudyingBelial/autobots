@@ -1785,7 +1785,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             // If resuming a previously failed task, attach prior run feedback on attempt 1.
             let mut pending_feedback: Option<(PathBuf, bool)> =
                 if let Some((prev_run_num, prev_log_dir, pt)) = prev_task {
-                    let fb_text = build_resume_feedback(prev_run_num, pt, prev_log_dir);
+                    let fb_text = crate::redact::redact_secrets(
+                        &build_resume_feedback(prev_run_num, pt, prev_log_dir),
+                        &extra_secrets,
+                    );
                     let fb_path = task_log_dir.join("resume_feedback.txt");
                     fs::write(&fb_path, fb_text).map_err(|e| {
                         format!("Failed to write {}: {e}", fb_path.display())
@@ -1950,17 +1953,20 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     }
 
                     let diff_patch = git::diff_full(&tc.git, &wt_dir);
-                    let fb_text = build_retry_feedback(
-                        &task.name,
-                        attempt + 1,
-                        max_attempts,
-                        &task.write_bounds,
-                        &analysis,
-                        &last_run_result,
-                        last_test_result.as_ref(),
-                        &last_audit,
-                        &last_diff_stat,
-                        &diff_patch,
+                    let fb_text = crate::redact::redact_secrets(
+                        &build_retry_feedback(
+                            &task.name,
+                            attempt + 1,
+                            max_attempts,
+                            &task.write_bounds,
+                            &analysis,
+                            &last_run_result,
+                            last_test_result.as_ref(),
+                            &last_audit,
+                            &last_diff_stat,
+                            &diff_patch,
+                        ),
+                        &extra_secrets,
                     );
                     let next_attempt_dir = task_log_dir
                         .join("attempts")

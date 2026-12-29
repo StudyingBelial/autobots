@@ -514,18 +514,30 @@ fn spawn_and_capture(
     extra_secrets: &[String],
 ) -> Result<RunResult, String> {
     if is_current_process_elevated() {
-        if let Some(tok) = create_non_admin_restricted_token() {
-            if let Ok(res) = spawn_restricted_and_capture(
-                spec,
-                tok.0,
-                timeout,
-                stdout_path,
-                stderr_path,
-                on_stdout_line.clone(),
-                on_stderr_line.clone(),
-                extra_secrets,
-            ) {
-                return Ok(res);
+        match create_non_admin_restricted_token() {
+            Some(tok) => {
+                match spawn_restricted_and_capture(
+                    spec,
+                    tok.0,
+                    timeout,
+                    stdout_path,
+                    stderr_path,
+                    on_stdout_line.clone(),
+                    on_stderr_line.clone(),
+                    extra_secrets,
+                ) {
+                    Ok(res) => return Ok(res),
+                    Err(e) => {
+                        eprintln!(
+                            "WARNING: Running elevated and restricted-token spawn failed ({e}); falling back to elevated parent token."
+                        );
+                    }
+                }
+            }
+            None => {
+                eprintln!(
+                    "WARNING: Running elevated and failed to create non-admin restricted token; falling back to elevated parent token."
+                );
             }
         }
     }

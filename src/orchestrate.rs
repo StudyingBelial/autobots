@@ -1849,13 +1849,27 @@ pub fn read_job_diff(
         Vec::new()
     };
 
+    let mut wt_cfg = cfg.clone();
+    if let Some(ref s) = summary {
+        let rsd = s.root_sandbox_dir.trim();
+        if !rsd.is_empty() {
+            wt_cfg.root_sandbox_dir = rsd.to_string();
+        }
+    }
+    let (wt_root, _) = crate::config::effective_worktrees_root(
+        &wt_cfg,
+        &state.job_name,
+        state.run_number,
+        &log_dir,
+    );
+
     for (tname, tbranch, bref) in task_refs {
         if let Some(tf) = task_filter {
             if !tname.eq_ignore_ascii_case(tf) {
                 continue;
             }
         }
-        let wt_dir = log_dir.join("worktrees").join(&tname);
+        let wt_dir = wt_root.join(&tname);
         let mut source = "none".to_string();
         let mut stat = String::new();
         let mut patch = None;
