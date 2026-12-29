@@ -41,7 +41,10 @@ enum Commands {
         #[arg(long)]
         skip_install: bool,
     },
-    Health,
+    Health {
+        #[arg(long)]
+        json: bool,
+    },
     Jobs {
         #[arg(long)]
         json: bool,
@@ -53,6 +56,8 @@ enum Commands {
     History {
         #[arg(value_name = "INDEX")]
         index: Option<usize>,
+        #[arg(long)]
+        json: bool,
     },
     #[command(visible_alias = "stats")]
     Eval {
@@ -171,6 +176,42 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    Cancel {
+        #[arg(value_name = "TARGET")]
+        target: String,
+        #[arg(long)]
+        run: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    Logs {
+        #[arg(value_name = "TARGET")]
+        target: String,
+        #[arg(long)]
+        run: Option<u32>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value = "")]
+        stream: String,
+        #[arg(long, default_value_t = 200)]
+        tail: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Diff {
+        #[arg(value_name = "TARGET")]
+        target: String,
+        #[arg(long)]
+        run: Option<u32>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        stat: bool,
+        #[arg(long, default_value_t = 400)]
+        max_lines: usize,
+        #[arg(long)]
+        json: bool,
+    },
     Mcp,
     Run {
         #[arg(value_name = "JOB")]
@@ -264,7 +305,10 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    Show,
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
     Set {
         key: String,
         value: String,
@@ -308,8 +352,23 @@ fn handle_config_cli(config_override: Option<&std::path::Path>, action: Option<C
     let mut cfg = config::load_config(&cfg_path)?;
 
     match action {
-        None | Some(ConfigAction::Show) => {
+        None => {
             config::print_config(&cfg, &cfg_path);
+            Ok(())
+        }
+        Some(ConfigAction::Show { json }) => {
+            if json {
+                let mut val = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "config_path".to_string(),
+                        serde_json::Value::String(cfg_path.to_string_lossy().to_string()),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+            } else {
+                config::print_config(&cfg, &cfg_path);
+            }
             Ok(())
         }
         Some(ConfigAction::Set { key, value }) => {
@@ -436,7 +495,7 @@ fn handle_agents_cli(config_override: Option<&std::path::Path>, json: bool) -> R
     Ok(())
 }
 
-fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<usize>) -> Result<(), String> {
+fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<usize>, json: bool) -> Result<(), String> {
     let cfg_path = config::resolve_config_path(config_override)?;
     let cfg = config::load_config(&cfg_path)?;
     let runs = history::collect_runs(std::path::Path::new(&cfg.logs_dir));
@@ -445,7 +504,14 @@ fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<u
         if idx == 0 || idx > runs.len() {
             return Err(format!("History index {idx} out of range (1..={}).", runs.len()));
         }
-        history::print_run_detail(&runs[idx - 1]);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&runs[idx - 1]).map_err(|e| e.to_string())?);
+        } else {
+            history::print_run_detail(&runs[idx - 1]);
+        }
+    } else if json {
+        let out = serde_json::json!({ "runs": runs });
+        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
     } else {
         history::print_runs(&runs);
     }
@@ -890,6 +956,80 @@ fn handle_status_cli(
     Ok(())
 }
 
+fn handle_cancel_cli(
+    config_override: Option<&std::path::Path>,
+    target: &str,
+    run: Option<u32>,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let state = orchestrate::cancel_job(std::path::Path::new(&cfg.logs_dir), target, run)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+    } else {
+        println!("Cancelled job: {}", state.job_id);
+        println!("State:         {}", state.state);
+        println!("Status file:   {}", state.status_path);
+    }
+    Ok(())
+}
+
+fn handle_logs_cli(
+    config_override: Option<&std::path::Path>,
+    target: &str,
+    run: Option<u32>,
+    task: Option<&str>,
+    stream: &str,
+    tail: usize,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let report = orchestrate::read_job_logs(
+        std::path::Path::new(&cfg.logs_dir),
+        target,
+        run,
+        task,
+        stream,
+        tail,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_logs_report(&report);
+    }
+    Ok(())
+}
+
+fn handle_diff_cli(
+    config_override: Option<&std::path::Path>,
+    target: &str,
+    run: Option<u32>,
+    task: Option<&str>,
+    stat: bool,
+    max_lines: usize,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let report = orchestrate::read_job_diff(
+        &cfg,
+        std::path::Path::new(&cfg.logs_dir),
+        target,
+        run,
+        task,
+        stat,
+        max_lines,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_diff_report(&report);
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_err_mode = matches!(
@@ -899,6 +1039,12 @@ fn main() -> ExitCode {
             | Some(Commands::Init { json: true, .. })
             | Some(Commands::Validate { json: true, .. })
             | Some(Commands::Status { json: true, .. })
+            | Some(Commands::Cancel { json: true, .. })
+            | Some(Commands::Logs { json: true, .. })
+            | Some(Commands::Diff { json: true, .. })
+            | Some(Commands::Health { json: true })
+            | Some(Commands::History { json: true, .. })
+            | Some(Commands::Config { action: Some(ConfigAction::Show { json: true }) })
             | Some(Commands::Jobs { json: true })
             | Some(Commands::Agents { json: true })
             | Some(Commands::Eval { json: true, .. })
@@ -979,6 +1125,50 @@ fn main() -> ExitCode {
             run,
             all,
             compact,
+            json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => emit_json_or_stderr(&err, json),
+        },
+        Some(Commands::Cancel { target, run, json }) => {
+            match handle_cancel_cli(cli.config.as_deref(), &target, run, json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => emit_json_or_stderr(&err, json),
+            }
+        }
+        Some(Commands::Logs {
+            target,
+            run,
+            task,
+            stream,
+            tail,
+            json,
+        }) => match handle_logs_cli(
+            cli.config.as_deref(),
+            &target,
+            run,
+            task.as_deref(),
+            &stream,
+            tail,
+            json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => emit_json_or_stderr(&err, json),
+        },
+        Some(Commands::Diff {
+            target,
+            run,
+            task,
+            stat,
+            max_lines,
+            json,
+        }) => match handle_diff_cli(
+            cli.config.as_deref(),
+            &target,
+            run,
+            task.as_deref(),
+            stat,
+            max_lines,
             json,
         ) {
             Ok(()) => ExitCode::SUCCESS,
@@ -1190,13 +1380,33 @@ fn main() -> ExitCode {
                 Some(Commands::Setup { skip_install }) => {
                     setup::run_setup(cli.config.as_deref(), skip_install)
                 }
-                Some(Commands::Health) => config::resolve_config_path(cli.config.as_deref())
-                    .and_then(|p| config::load_config(&p))
-                    .and_then(|cfg| runner::check_model_health(&cfg)),
+                Some(Commands::Health { json }) => {
+                    if json {
+                        match config::resolve_config_path(cli.config.as_deref())
+                            .and_then(|p| config::load_config(&p))
+                        {
+                            Ok(cfg) => {
+                                let out = runner::check_model_health_json(&cfg);
+                                let ok = out.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
+                                if ok {
+                                    Ok(())
+                                } else {
+                                    return ExitCode::FAILURE;
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        config::resolve_config_path(cli.config.as_deref())
+                            .and_then(|p| config::load_config(&p))
+                            .and_then(|cfg| runner::check_model_health(&cfg))
+                    }
+                }
                 Some(Commands::Jobs { json }) => handle_jobs_cli(cli.config.as_deref(), json),
                 Some(Commands::Agents { json }) => handle_agents_cli(cli.config.as_deref(), json),
-                Some(Commands::History { index }) => {
-                    handle_history_cli(cli.config.as_deref(), index)
+                Some(Commands::History { index, json }) => {
+                    handle_history_cli(cli.config.as_deref(), index, json)
                 }
                 Some(Commands::Eval {
                     job,
@@ -1256,6 +1466,9 @@ fn main() -> ExitCode {
                 Some(Commands::Init { .. })
                 | Some(Commands::Validate { .. })
                 | Some(Commands::Status { .. })
+                | Some(Commands::Cancel { .. })
+                | Some(Commands::Logs { .. })
+                | Some(Commands::Diff { .. })
                 | Some(Commands::Mcp)
                 | Some(Commands::Run { .. })
                 | Some(Commands::Resume { .. }) => unreachable!(),

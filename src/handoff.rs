@@ -416,7 +416,15 @@ pub fn write_handoff(
     let task_failures = report
         .tasks
         .iter()
-        .filter(|t| !t.skipped && !t.reused && !t.run_result.success())
+        .filter(|t| {
+            !t.skipped
+                && !t.reused
+                && (!t.run_result.success()
+                    || matches!(
+                        t.audit.worker_status.to_ascii_uppercase().as_str(),
+                        "FAIL" | "BLOCKED"
+                    ))
+        })
         .count();
     let test_failures = report
         .tasks
@@ -1094,6 +1102,92 @@ mod tests {
         assert_eq!(compact.changed_files, vec!["src/main.rs"]);
         assert_eq!(compact.diff_stats.len(), 1);
         assert!(!compact.next_step_hints.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_handoff_marks_exit_zero_worker_fail_as_overall_fail() {
+        let base = std::env::temp_dir().join(format!(
+            "automationjob-handoff-worker-fail-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let handoff_dir = base.join("handoff");
+        let run_log_dir = base.join("run-1");
+        fs::create_dir_all(&handoff_dir).unwrap();
+        fs::create_dir_all(&run_log_dir).unwrap();
+
+        let task = TaskRecord {
+            name: "t".to_string(),
+            agent_name: "cinis".to_string(),
+            model_name: "m".to_string(),
+            prompt_version: "fnv1a:0123456789ab".to_string(),
+            branch: "task/demo/t".to_string(),
+            base_ref: "job/demo".to_string(),
+            worktree: base.join("wt"),
+            write_bounds: vec![".".to_string()],
+            depends_on: None,
+            attempts: 1,
+            attempt_history: Vec::new(),
+            stopped_reason: None,
+            merge_note: None,
+            merge_failed: false,
+            skipped: false,
+            reused: false,
+            reused_from_run: None,
+            duration_ms: 1000,
+            telemetry: Telemetry::default(),
+            run_result: RunResult {
+                exit_code: Some(0),
+                timed_out: false,
+                duration_secs: 1,
+                duration_ms: 1000,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            audit: TaskAudit {
+                secure: true,
+                worker_status: "FAIL".to_string(),
+                last_message: "Pi stream error: ECONNREFUSED".to_string(),
+                out_of_bounds_files: Vec::new(),
+                out_of_repo_refs: Vec::new(),
+                branch_tampered: false,
+                head_tampered: false,
+                changed_files: Vec::new(),
+            },
+            test_result: None,
+            test_result_label: None,
+            process_label: None,
+            diff_stat: String::new(),
+        };
+
+        let report = HandoffReport {
+            job_name: "demo".to_string(),
+            job_dir: base.join("job"),
+            run_number: 1,
+            agent_name: "cinis".to_string(),
+            model_name: "m".to_string(),
+            prompt_version: "fnv1a:0123456789ab".to_string(),
+            model_base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model_status: "skipped".to_string(),
+            project_dir: base.join("proj"),
+            root_sandbox_dir: String::new(),
+            base_branch: "main".to_string(),
+            job_branch: "job/demo".to_string(),
+            dependency_mode: DependencyMode::Separate,
+            resumed_from_run: None,
+            resumed_from_log_dir: None,
+            duration_ms: 1000,
+            run_log_dir: run_log_dir.clone(),
+            setup_stage: None,
+            tasks: vec![task],
+        };
+
+        let (_md_path, _copy, summary) = write_handoff(&handoff_dir, &run_log_dir, &report).unwrap();
+        assert_eq!(summary.task_failures, 1);
+        assert_eq!(summary.overall_status, "FAIL");
+        assert_ne!(summary.exit_code, 0);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -157,6 +157,7 @@ pub fn scan_events(
 
     let mut out_of_repo = BTreeSet::new();
     let mut last_message = String::new();
+    let mut fatal_stream_error: Option<String> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -168,6 +169,22 @@ pub fn scan_events(
         };
 
         let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if event_type == "auto_retry_end" {
+            match val.get("success").and_then(Value::as_bool) {
+                Some(false) => {
+                    let msg = val
+                        .get("finalError")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("pi auto_retry_end reported failure");
+                    fatal_stream_error = Some(msg.to_string());
+                }
+                Some(true) => {
+                    fatal_stream_error = None;
+                }
+                None => {}
+            }
+        }
         if event_type.contains("tool") {
             collect_tool_paths(&val, &allowed_roots, &mut out_of_repo);
             if let Some(cmd_str) = val
@@ -195,29 +212,55 @@ pub fn scan_events(
             .and_then(Value::as_str)
             .unwrap_or("");
         if role == "assistant" {
+            let stop_reason = val
+                .pointer("/message/stopReason")
+                .or_else(|| val.get("stopReason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if stop_reason == "error" {
+                let err_msg = val
+                    .pointer("/message/errorMessage")
+                    .or_else(|| val.get("errorMessage"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("assistant message ended with stopReason=error");
+                fatal_stream_error = Some(err_msg.to_string());
+            } else if matches!(stop_reason, "stop" | "toolUse") {
+                fatal_stream_error = None;
+            }
             if let Some(content) = val.pointer("/message/content").or_else(|| val.get("content")) {
                 if let Some(text) = extract_text_from_value(content) {
                     if !text.trim().is_empty() {
                         last_message = text;
+                        if stop_reason != "error" {
+                            fatal_stream_error = None;
+                        }
                     }
                 }
             }
         }
     }
 
-    if last_message.is_empty() && !raw.trim().is_empty() {
-        last_message = raw
-            .lines()
-            .rev()
-            .take(20)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
+    if last_message.is_empty() {
+        if let Some(ref err) = fatal_stream_error {
+            last_message = format!("Pi stream error: {err}");
+        } else if !raw.trim().is_empty() {
+            last_message = raw
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
     }
 
-    let worker_status = parse_worker_status(&last_message);
+    let mut worker_status = parse_worker_status(&last_message);
+    if worker_status == "UNKNOWN" && fatal_stream_error.is_some() {
+        worker_status = "FAIL".to_string();
+    }
     (worker_status, last_message, out_of_repo.into_iter().collect())
 }
 
@@ -264,5 +307,53 @@ pub fn audit_task(
         branch_tampered,
         head_tampered,
         changed_files: after.changed_files.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_temp_events(label: &str, content: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("automationjob-audit-{label}-{nanos}.jsonl"));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn scan_events_marks_unrecovered_stream_error_as_fail() {
+        let events = [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Connection error.: connect ECONNREFUSED 127.0.0.1:18080"}}"#,
+            r#"{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"Connection error.: connect ECONNREFUSED 127.0.0.1:18080"}"#,
+        ]
+        .join("\n");
+        let path = write_temp_events("conn-err", &events);
+        let dummy = Path::new(".");
+        let (status, last_msg, _) = scan_events(&path, dummy, dummy, dummy);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(status, "FAIL");
+        assert!(last_msg.contains("ECONNREFUSED"));
+    }
+
+    #[test]
+    fn scan_events_clears_stream_error_after_recovery() {
+        let events = [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"transient timeout"}}"#,
+            r#"{"type":"auto_retry_end","success":true,"attempt":1}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"STATUS: PASS"}],"stopReason":"stop"}}"#,
+        ]
+        .join("\n");
+        let path = write_temp_events("recovered", &events);
+        let dummy = Path::new(".");
+        let (status, _, _) = scan_events(&path, dummy, dummy, dummy);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(status, "PASS");
     }
 }

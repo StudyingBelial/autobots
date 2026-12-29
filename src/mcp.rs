@@ -127,6 +127,48 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "automationjob_cancel",
+            "description": "Cancel a queued or running detached job and terminate its process tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "job_id (e.g. demo__run-1), job name, or log dir path." },
+                    "run": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "automationjob_logs",
+            "description": "Read or tail worker, setup, or task logs (events.jsonl, stderr.log, test stdout/stderr) for a job run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "job_id, job name, or log dir path." },
+                    "run": { "type": "integer", "minimum": 1 },
+                    "task": { "type": "string", "description": "Optional task name to read task-level logs." },
+                    "stream": { "type": "string", "description": "worker|stdout|stderr|setup (job) or events|stderr|test|test-stdout|test-stderr|all (task)." },
+                    "tail": { "type": "integer", "minimum": 0, "default": 200, "description": "Number of trailing lines per file (0 for full file)." }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "automationjob_diff",
+            "description": "Inspect git diff --stat and patch for a job branch or individual task branch/worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "job_id, job name, or log dir path." },
+                    "run": { "type": "integer", "minimum": 1 },
+                    "task": { "type": "string", "description": "Optional task name filter." },
+                    "stat": { "type": "boolean", "default": false, "description": "Return diff --stat only without patch body." },
+                    "max_lines": { "type": "integer", "minimum": 0, "default": 400, "description": "Maximum patch lines per diff (0 for unlimited)." }
+                },
+                "required": ["target"]
+            }
+        },
+        {
             "name": "automationjob_get_handoff",
             "description": "Fetch the compact machine-readable handoff JSON (and optionally markdown handoff) for a finished run.",
             "inputSchema": {
@@ -361,6 +403,46 @@ fn call_tool(
                 let states = orchestrate::collect_job_states(logs_root);
                 Ok(json!({ "jobs": states }))
             }
+        }
+        "automationjob_cancel" => {
+            let target = opt_str(args, "target")
+                .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
+            let state = orchestrate::cancel_job(
+                Path::new(&cfg.logs_dir),
+                target,
+                opt_u32(args, "run"),
+            )?;
+            serde_json::to_value(&state).map_err(|e| e.to_string())
+        }
+        "automationjob_logs" => {
+            let target = opt_str(args, "target")
+                .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
+            let tail = opt_u32(args, "tail").unwrap_or(200) as usize;
+            let report = orchestrate::read_job_logs(
+                Path::new(&cfg.logs_dir),
+                target,
+                opt_u32(args, "run"),
+                opt_str(args, "task"),
+                opt_str(args, "stream").unwrap_or(""),
+                tail,
+            )?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        "automationjob_diff" => {
+            let target = opt_str(args, "target")
+                .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
+            let stat_only = opt_bool(args, "stat").unwrap_or(false);
+            let max_lines = opt_u32(args, "max_lines").unwrap_or(400) as usize;
+            let report = orchestrate::read_job_diff(
+                &cfg,
+                Path::new(&cfg.logs_dir),
+                target,
+                opt_u32(args, "run"),
+                opt_str(args, "task"),
+                stat_only,
+                max_lines,
+            )?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "automationjob_get_handoff" => {
             let target = opt_str(args, "target")
@@ -600,6 +682,9 @@ mod tests {
         let list = tools["result"]["tools"].as_array().unwrap();
         assert!(list.iter().any(|t| t["name"] == "automationjob_run_job"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_status"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_cancel"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_logs"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_diff"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_get_handoff"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_validate_job"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_init_job"));

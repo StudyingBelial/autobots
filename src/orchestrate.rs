@@ -14,10 +14,13 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -1520,7 +1523,480 @@ $n.Dispose()
     results
 }
 
+// --- cancel, logs, and diff ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogFileContent {
+    pub label: String,
+    pub path: String,
+    pub total_lines: usize,
+    pub truncated: bool,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogsReport {
+    pub job_id: String,
+    pub job_name: String,
+    pub run_number: u32,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub stream: String,
+    pub tail_lines: usize,
+    pub files: Vec<LogFileContent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskDiffEntry {
+    pub task: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub source: String, // "branch" | "worktree" | "none"
+    pub stat: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffReport {
+    pub job_id: String,
+    pub job_name: String,
+    pub run_number: u32,
+    pub project_dir: String,
+    pub base_branch: String,
+    pub job_branch: String,
+    pub stat_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_stat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_patch: Option<String>,
+    pub tasks: Vec<TaskDiffEntry>,
+}
+
+fn read_tail_file(label: &str, path: &Path, tail_lines: usize) -> Option<LogFileContent> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    let (content, truncated) = if tail_lines > 0 && total_lines > tail_lines {
+        (lines[total_lines - tail_lines..].join("\n"), true)
+    } else {
+        (raw.trim_end().to_string(), false)
+    };
+    Some(LogFileContent {
+        label: label.to_string(),
+        path: strip_win_prefix(path).to_string_lossy().to_string(),
+        total_lines,
+        truncated,
+        content,
+    })
+}
+
+fn cap_lines(raw: &str, max_lines: usize) -> (String, bool) {
+    let lines: Vec<&str> = raw.lines().collect();
+    if max_lines > 0 && lines.len() > max_lines {
+        (lines[..max_lines].join("\n"), true)
+    } else {
+        (raw.trim_end().to_string(), false)
+    }
+}
+
+pub fn cancel_job(
+    logs_root: &Path,
+    target: &str,
+    run_number: Option<u32>,
+) -> Result<JobState, String> {
+    let mut state = resolve_job_state(logs_root, target, run_number)?;
+    if state.state == "finished" {
+        return Err(format!("Job '{}' is already finished.", state.job_id));
+    }
+    if state.state == "cancelled" {
+        return Err(format!("Job '{}' is already cancelled.", state.job_id));
+    }
+
+    if let Some(pid) = state.pid {
+        if is_process_alive(pid) {
+            let out = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .output()
+                .map_err(|e| format!("Failed to invoke taskkill for PID {pid}: {e}"))?;
+            if !out.status.success() && is_process_alive(pid) {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("Failed to terminate job '{}' (PID {pid}): {err}", state.job_id));
+            }
+        }
+    }
+
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    state.state = "cancelled".to_string();
+    state.overall_status = Some("CANCELLED".to_string());
+    state.exit_code = Some(history::EXIT_ERROR);
+    state.finished_at = Some(now);
+    state.stale = false;
+    state.touch();
+    write_job_state(Path::new(&state.log_dir), &state)?;
+    Ok(state)
+}
+
+pub fn read_job_logs(
+    logs_root: &Path,
+    target: &str,
+    run_number: Option<u32>,
+    task: Option<&str>,
+    stream: &str,
+    tail_lines: usize,
+) -> Result<LogsReport, String> {
+    let state = resolve_job_state(logs_root, target, run_number)?;
+    let log_dir = PathBuf::from(&state.log_dir);
+    let stream_norm = stream.trim().to_ascii_lowercase();
+    let task_clean = task.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut files = Vec::new();
+
+    if let Some(ref tname) = task_clean {
+        let tdir = log_dir.join("tasks").join(tname);
+        if !tdir.is_dir() {
+            return Err(format!(
+                "No task log directory found for task '{}' in '{}'.",
+                tname, state.job_id
+            ));
+        }
+        let candidates: Vec<(&str, &str)> = match stream_norm.as_str() {
+            "events" | "" | "default" => vec![("events", "events.jsonl")],
+            "stderr" => vec![("stderr", "stderr.log")],
+            "test" => vec![("test_stdout", "test_stdout.log"), ("test_stderr", "test_stderr.log")],
+            "test-stdout" => vec![("test_stdout", "test_stdout.log")],
+            "test-stderr" => vec![("test_stderr", "test_stderr.log")],
+            "all" => vec![
+                ("events", "events.jsonl"),
+                ("stderr", "stderr.log"),
+                ("test_stdout", "test_stdout.log"),
+                ("test_stderr", "test_stderr.log"),
+            ],
+            other => {
+                return Err(format!(
+                    "Unknown task log stream '{other}'. Valid values: events, stderr, test, test-stdout, test-stderr, all."
+                ))
+            }
+        };
+        for (label, fname) in candidates {
+            if let Some(entry) = read_tail_file(label, &tdir.join(fname), tail_lines) {
+                files.push(entry);
+            }
+        }
+    } else {
+        match stream_norm.as_str() {
+            "worker" | "" | "default" => {
+                for (label, fname) in [
+                    ("worker_stdout", "worker_stdout.log"),
+                    ("worker_stderr", "worker_stderr.log"),
+                ] {
+                    if let Some(entry) = read_tail_file(label, &log_dir.join(fname), tail_lines) {
+                        files.push(entry);
+                    }
+                }
+            }
+            "stdout" => {
+                if let Some(entry) = read_tail_file("worker_stdout", &log_dir.join("worker_stdout.log"), tail_lines) {
+                    files.push(entry);
+                }
+            }
+            "stderr" => {
+                if let Some(entry) = read_tail_file("worker_stderr", &log_dir.join("worker_stderr.log"), tail_lines) {
+                    files.push(entry);
+                }
+            }
+            "setup" => {
+                let sdir = log_dir.join("stages").join("setup");
+                for (label, fname) in [("setup_stdout", "stdout.log"), ("setup_stderr", "stderr.log")] {
+                    if let Some(entry) = read_tail_file(label, &sdir.join(fname), tail_lines) {
+                        files.push(entry);
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Unknown job log stream '{other}'. Valid values: worker, stdout, stderr, setup (or pass --task <name>)."
+                ))
+            }
+        }
+    }
+
+    Ok(LogsReport {
+        job_id: state.job_id,
+        job_name: state.job_name,
+        run_number: state.run_number,
+        state: state.state,
+        task: task_clean,
+        stream: if stream_norm.is_empty() || stream_norm == "default" {
+            if task.is_some() { "events" } else { "worker" }.to_string()
+        } else {
+            stream_norm
+        },
+        tail_lines,
+        files,
+    })
+}
+
+pub fn print_logs_report(report: &LogsReport) {
+    println!(
+        "=== LOGS: {} (state={}, stream={}) ===",
+        report.job_id, report.state, report.stream
+    );
+    if report.files.is_empty() {
+        println!("(no matching log files found)");
+        return;
+    }
+    for f in &report.files {
+        let trunc = if f.truncated {
+            format!(" [last {} of {} lines]", report.tail_lines, f.total_lines)
+        } else {
+            format!(" [{} lines]", f.total_lines)
+        };
+        println!("\n--- {} ({}){} ---", f.label, f.path, trunc);
+        if f.content.is_empty() {
+            println!("(empty)");
+        } else {
+            println!("{}", f.content);
+        }
+    }
+}
+
+pub fn read_job_diff(
+    cfg: &Config,
+    logs_root: &Path,
+    target: &str,
+    run_number: Option<u32>,
+    task: Option<&str>,
+    stat_only: bool,
+    max_lines: usize,
+) -> Result<DiffReport, String> {
+    let state = resolve_job_state(logs_root, target, run_number)?;
+    let log_dir = PathBuf::from(&state.log_dir);
+    let summary_path = log_dir.join("summary.json");
+    let summary: Option<history::RunSummary> = if summary_path.is_file() {
+        fs::read_to_string(&summary_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    } else {
+        None
+    };
+
+    let (project_dir_str, base_branch, job_branch) = if let Some(ref s) = summary {
+        (s.project_dir.clone(), s.base_branch.clone(), s.job_branch.clone())
+    } else {
+        let loaded = (!state.job_dir.trim().is_empty())
+            .then(|| job::load_job(Path::new(&state.job_dir)).ok())
+            .flatten();
+        let proj = loaded
+            .as_ref()
+            .map(|l| strip_win_prefix(&l.project_dir).to_string_lossy().to_string())
+            .unwrap_or_default();
+        let bb = loaded
+            .as_ref()
+            .and_then(|l| l.base_branch.clone())
+            .unwrap_or_else(|| cfg.base_branch.clone());
+        (proj, bb, String::new())
+    };
+
+    let git_exe = deps::find_executable(&["git.exe", "git"], &[])
+        .unwrap_or_else(|| PathBuf::from("git"));
+    let project_dir = Path::new(&project_dir_str);
+    let task_filter = task.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut job_stat = None;
+    let mut job_patch = None;
+    if task_filter.is_none()
+        && project_dir.is_dir()
+        && !base_branch.is_empty()
+        && !job_branch.is_empty()
+        && git::branch_exists(&git_exe, project_dir, &base_branch)
+        && git::branch_exists(&git_exe, project_dir, &job_branch)
+    {
+        let range = format!("{base_branch}...{job_branch}");
+        if let Ok(o) = git::git_cmd(&git_exe, project_dir, &["diff", "--stat", &range]) {
+            if o.success && !o.stdout.trim().is_empty() {
+                job_stat = Some(o.stdout);
+            }
+        }
+        if !stat_only {
+            if let Ok(o) = git::git_cmd(&git_exe, project_dir, &["diff", &range]) {
+                if o.success && !o.stdout.trim().is_empty() {
+                    let (capped, _) = cap_lines(&o.stdout, max_lines);
+                    job_patch = Some(capped);
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    let task_refs: Vec<(String, String, String)> = if let Some(ref s) = summary {
+        s.tasks
+            .iter()
+            .map(|t| {
+                let bref = if !t.base_ref.trim().is_empty() {
+                    t.base_ref.clone()
+                } else {
+                    s.job_branch.clone()
+                };
+                (t.name.clone(), t.branch.clone(), bref)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (tname, tbranch, bref) in task_refs {
+        if let Some(tf) = task_filter {
+            if !tname.eq_ignore_ascii_case(tf) {
+                continue;
+            }
+        }
+        let wt_dir = log_dir.join("worktrees").join(&tname);
+        let mut source = "none".to_string();
+        let mut stat = String::new();
+        let mut patch = None;
+        let mut truncated = false;
+
+        if project_dir.is_dir()
+            && !tbranch.is_empty()
+            && !bref.is_empty()
+            && git::branch_exists(&git_exe, project_dir, &tbranch)
+            && git::branch_exists(&git_exe, project_dir, &bref)
+        {
+            let range = format!("{bref}...{tbranch}");
+            if let Ok(o) = git::git_cmd(&git_exe, project_dir, &["diff", "--stat", &range]) {
+                if o.success && !o.stdout.trim().is_empty() {
+                    source = "branch".to_string();
+                    stat = o.stdout;
+                }
+            }
+            if source == "branch" && !stat_only {
+                if let Ok(o) = git::git_cmd(&git_exe, project_dir, &["diff", &range]) {
+                    if o.success {
+                        let (capped, was_trunc) = cap_lines(&o.stdout, max_lines);
+                        patch = Some(capped);
+                        truncated = was_trunc;
+                    }
+                }
+            }
+        }
+
+        if source == "none" && wt_dir.is_dir() {
+            let wt_stat = git::diff_stat(&git_exe, &wt_dir);
+            if !wt_stat.trim().is_empty() {
+                source = "worktree".to_string();
+                stat = wt_stat;
+                if !stat_only {
+                    let wt_patch = git::diff_full(&git_exe, &wt_dir);
+                    let (capped, was_trunc) = cap_lines(&wt_patch, max_lines);
+                    patch = Some(capped);
+                    truncated = was_trunc;
+                }
+            }
+        }
+
+        entries.push(TaskDiffEntry {
+            task: tname,
+            branch: tbranch,
+            base_ref: bref,
+            source,
+            stat,
+            patch,
+            truncated,
+        });
+    }
+
+    Ok(DiffReport {
+        job_id: state.job_id,
+        job_name: state.job_name,
+        run_number: state.run_number,
+        project_dir: project_dir_str,
+        base_branch,
+        job_branch,
+        stat_only,
+        job_stat,
+        job_patch,
+        tasks: entries,
+    })
+}
+
+pub fn print_diff_report(report: &DiffReport) {
+    println!("=== DIFF: {} ===", report.job_id);
+    if !report.job_branch.is_empty() {
+        println!("Branch: {} (base: {})", report.job_branch, report.base_branch);
+    }
+    if let Some(ref js) = report.job_stat {
+        println!("\n--- Job diff --stat ---\n{js}");
+    }
+    if let Some(ref jp) = report.job_patch {
+        println!("\n--- Job diff ---\n{jp}");
+    }
+    if report.tasks.is_empty() {
+        println!("(no task diff records available)");
+        return;
+    }
+    for t in &report.tasks {
+        println!(
+            "\n--- Task: {} (source={}, {} -> {}) ---",
+            t.task, t.source, t.base_ref, t.branch
+        );
+        if !t.stat.trim().is_empty() {
+            println!("{}", t.stat);
+        } else {
+            println!("(no changes)");
+        }
+        if let Some(ref p) = t.patch {
+            if !p.trim().is_empty() {
+                println!("{p}");
+                if t.truncated {
+                    println!("... (diff truncated)");
+                }
+            }
+        }
+    }
+}
+
 // --- detached worker spawn ---
+
+struct InheritGuard(Vec<(HANDLE, u32)>);
+
+impl InheritGuard {
+    fn suppress_stdio() -> Self {
+        let handles = [
+            io::stdin().as_raw_handle() as HANDLE,
+            io::stdout().as_raw_handle() as HANDLE,
+            io::stderr().as_raw_handle() as HANDLE,
+        ];
+        let mut saved = Vec::new();
+        for h in handles {
+            if h.is_null() {
+                continue;
+            }
+            let mut flags = 0u32;
+            unsafe {
+                if GetHandleInformation(h, &mut flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    saved.push((h, flags));
+                }
+            }
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for InheritGuard {
+    fn drop(&mut self) {
+        for &(h, flags) in &self.0 {
+            unsafe {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
+}
 
 pub fn spawn_detached_worker(args: &[String], run_log_dir: &Path) -> Result<u32, String> {
     let exe = std::env::current_exe()
@@ -1539,6 +2015,7 @@ pub fn spawn_detached_worker(args: &[String], run_log_dir: &Path) -> Result<u32,
         .stderr(Stdio::from(stderr_file))
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 
+    let _guard = InheritGuard::suppress_stdio();
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn detached worker: {e}"))?;
@@ -1718,5 +2195,55 @@ mod tests {
         assert!(t2.instructions.unwrap().contains("STATUS: PASS"));
 
         assert!(parse_task_arg("bad/name: x").is_err());
+    }
+
+    #[test]
+    fn read_job_logs_tails_worker_and_task_files() {
+        let base = temp_dir("logs");
+        let logs_root = base.join("logs");
+        let run_dir = logs_root.join("demo").join("1");
+        let task_dir = run_dir.join("tasks").join("impl");
+        fs::create_dir_all(&task_dir).unwrap();
+
+        let mut st = JobState::new("demo", &base.join("job"), 1, &run_dir, 1);
+        st.state = "finished".to_string();
+        write_job_state(&run_dir, &st).unwrap();
+        fs::write(run_dir.join("worker_stdout.log"), "l1\nl2\nl3\nl4\n").unwrap();
+        fs::write(task_dir.join("events.jsonl"), "e1\ne2\ne3\n").unwrap();
+
+        let w = read_job_logs(&logs_root, "demo__run-1", None, None, "", 2).unwrap();
+        assert_eq!(w.files.len(), 1);
+        assert!(w.files[0].truncated);
+        assert_eq!(w.files[0].total_lines, 4);
+        assert_eq!(w.files[0].content, "l3\nl4");
+
+        let t = read_job_logs(&logs_root, "demo__run-1", None, Some("impl"), "events", 10).unwrap();
+        assert_eq!(t.files.len(), 1);
+        assert!(!t.files[0].truncated);
+        assert_eq!(t.files[0].content, "e1\ne2\ne3");
+
+        assert!(cancel_job(&logs_root, "demo__run-1", None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancel_job_marks_stale_queued_job_cancelled() {
+        let base = temp_dir("cancel");
+        let logs_root = base.join("logs");
+        let run_dir = logs_root.join("demo").join("1");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let mut st = JobState::new("demo", &base.join("job"), 1, &run_dir, 1);
+        st.state = "running".to_string();
+        st.pid = None;
+        write_job_state(&run_dir, &st).unwrap();
+
+        let cancelled = cancel_job(&logs_root, "demo__run-1", None).unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        assert_eq!(cancelled.overall_status.as_deref(), Some("CANCELLED"));
+        assert!(cancelled.finished_at.is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
