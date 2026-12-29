@@ -8,6 +8,7 @@ use crate::config::{
 use crate::deps;
 use crate::history;
 use crate::job;
+use crate::orchestrate;
 use crate::runner;
 use crate::setup;
 use std::io::{self, Write};
@@ -68,10 +69,16 @@ fn print_banner(config_override: Option<&Path>) {
 
 fn print_help() {
     println!("Commands:");
-    println!("  /run [job] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
-    println!("      Run a job by name (in jobs dir), folder path, or job.json path");
-    println!("  /resume [job|log-dir] [--run <n>] [--log-dir <path>] [--agent <name>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--non-interactive|--yes] [--json]");
+    println!("  /run [job] [--spec <file|->] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--detach] [--on-complete <cmd>] [--sentinel <path>] [--webhook <url>] [--notify|--no-notify] [--non-interactive|--yes] [--json]");
+    println!("      Run a job by name (in jobs dir), folder path, job.json path, or inline spec");
+    println!("  /resume [job|log-dir] [--run <n>] [--log-dir <path>] [--agent <name>] [--max-retries <n>] [--stop-on <list>] [--no-continue-session] [--no-model-start] [--shutdown|--no-shutdown] [--detach] [--on-complete <cmd>] [--sentinel <path>] [--webhook <url>] [--notify|--no-notify] [--non-interactive|--yes] [--json]");
     println!("      Resume a previous run, reusing cleanly passed tasks and re-running failed/blocked ones");
+    println!("  /init <name> --project <dir> [--task <name[:prompt]>]... [--spec <file|->] [--agent <name>] [--force] [--json]");
+    println!("      Scaffold a job folder and instructions without manual authoring");
+    println!("  /validate [job] [--spec <file|->] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--json]");
+    println!("      Pre-flight validate manifest, git state, bounds, and agents without running Pi");
+    println!("  /status [job_id|job] [--run <n>] [--all] [--compact] [--json]");
+    println!("      Inspect active or finished jobs (and compact handoffs)");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
     println!("  /health");
@@ -231,6 +238,7 @@ fn handle_config(config_override: Option<&Path>, args: &[String]) -> Result<(), 
 
 fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
     let mut job_override: Option<String> = None;
+    let mut spec_arg: Option<String> = None;
     let mut agent_override: Option<String> = None;
     let mut branch_override: Option<String> = None;
     let mut handoff_override: Option<String> = None;
@@ -239,6 +247,11 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
     let mut no_continue_session = false;
     let mut no_model_start = false;
     let mut shutdown_override: Option<bool> = None;
+    let mut detach = false;
+    let mut on_complete_override: Option<String> = None;
+    let mut sentinel_override: Option<String> = None;
+    let mut webhook_override: Option<String> = None;
+    let mut notify_override: Option<bool> = None;
     let mut non_interactive = false;
     let mut json_output = false;
 
@@ -259,6 +272,14 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
                     args.get(i)
                         .cloned()
                         .ok_or_else(|| "Missing value for --job".to_string())?,
+                );
+            }
+            "--spec" => {
+                i += 1;
+                spec_arg = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --spec".to_string())?,
                 );
             }
             "--branch" => {
@@ -306,6 +327,39 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
             "--no-shutdown" => {
                 shutdown_override = Some(false);
             }
+            "--detach" => {
+                detach = true;
+            }
+            "--on-complete" => {
+                i += 1;
+                on_complete_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --on-complete".to_string())?,
+                );
+            }
+            "--sentinel" => {
+                i += 1;
+                sentinel_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --sentinel".to_string())?,
+                );
+            }
+            "--webhook" => {
+                i += 1;
+                webhook_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --webhook".to_string())?,
+                );
+            }
+            "--notify" => {
+                notify_override = Some(true);
+            }
+            "--no-notify" => {
+                notify_override = Some(false);
+            }
             "--non-interactive" | "--yes" | "-y" => {
                 non_interactive = true;
             }
@@ -322,6 +376,14 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
         i += 1;
     }
 
+    if let Some(ref sa) = spec_arg {
+        let cfg_path = resolve_config_path(config_override)?;
+        let cfg = load_config(&cfg_path)?;
+        let parsed = orchestrate::read_spec_input(sa)?;
+        let init = orchestrate::materialize_spec(&cfg, &parsed, None, None, false, true)?;
+        job_override = Some(init.job_dir);
+    }
+
     let opts = runner::RunOptions {
         config_override,
         agent_override: agent_override.as_deref(),
@@ -333,9 +395,26 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
         no_continue_session,
         no_model_start,
         shutdown_override,
-        non_interactive,
+        non_interactive: non_interactive || detach,
         json_output,
+        on_complete_override: on_complete_override.as_deref(),
+        sentinel_override: sentinel_override.as_deref(),
+        webhook_override: webhook_override.as_deref(),
+        notify_override,
+        preallocated_run: None,
     };
+    if detach {
+        let state = runner::detach_run(&opts)?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("Submitted detached job: {} (status: {})", state.job_id, state.status_path);
+        }
+        return Ok(());
+    }
     let summary = runner::run_job(&opts)?;
     if json_output {
         println!(
@@ -356,6 +435,11 @@ fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), 
     let mut no_continue_session = false;
     let mut no_model_start = false;
     let mut shutdown_override: Option<bool> = None;
+    let mut detach = false;
+    let mut on_complete_override: Option<String> = None;
+    let mut sentinel_override: Option<String> = None;
+    let mut webhook_override: Option<String> = None;
+    let mut notify_override: Option<bool> = None;
     let mut non_interactive = false;
     let mut json_output = false;
 
@@ -416,6 +500,39 @@ fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), 
             "--no-shutdown" => {
                 shutdown_override = Some(false);
             }
+            "--detach" => {
+                detach = true;
+            }
+            "--on-complete" => {
+                i += 1;
+                on_complete_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --on-complete".to_string())?,
+                );
+            }
+            "--sentinel" => {
+                i += 1;
+                sentinel_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --sentinel".to_string())?,
+                );
+            }
+            "--webhook" => {
+                i += 1;
+                webhook_override = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --webhook".to_string())?,
+                );
+            }
+            "--notify" => {
+                notify_override = Some(true);
+            }
+            "--no-notify" => {
+                notify_override = Some(false);
+            }
             "--non-interactive" | "--yes" | "-y" => {
                 non_interactive = true;
             }
@@ -443,15 +560,224 @@ fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), 
         no_continue_session,
         no_model_start,
         shutdown_override,
-        non_interactive,
+        non_interactive: non_interactive || detach,
         json_output,
+        on_complete_override: on_complete_override.as_deref(),
+        sentinel_override: sentinel_override.as_deref(),
+        webhook_override: webhook_override.as_deref(),
+        notify_override,
+        preallocated_run: None,
     };
+    if detach {
+        let state = runner::detach_resume(&opts)?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("Submitted detached resume: {} (status: {})", state.job_id, state.status_path);
+        }
+        return Ok(());
+    }
     let summary = runner::resume_job(&opts)?;
     if json_output {
         println!(
             "{}",
             serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
         );
+    }
+    Ok(())
+}
+
+fn handle_init(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+
+    let mut name: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut tasks: Vec<String> = Vec::new();
+    let mut spec_arg: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut force = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {
+                i += 1;
+                project = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --project".to_string())?);
+            }
+            "--task" => {
+                i += 1;
+                tasks.push(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+            }
+            "--spec" => {
+                i += 1;
+                spec_arg = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --spec".to_string())?);
+            }
+            "--agent" => {
+                i += 1;
+                agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+            }
+            "--force" => force = true,
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && name.is_none() => name = Some(other.to_string()),
+            other => return Err(format!("Unknown /init option: {other}")),
+        }
+        i += 1;
+    }
+
+    let mut spec = if let Some(ref sa) = spec_arg {
+        orchestrate::read_spec_input(sa)?
+    } else {
+        let project_dir = project.ok_or_else(|| "Usage: /init <name> --project <dir> [--task <name[:prompt]>]... | --spec <file>".to_string())?;
+        let parsed_tasks = if tasks.is_empty() {
+            vec![orchestrate::parse_task_arg("impl")?]
+        } else {
+            tasks
+                .iter()
+                .map(|t| orchestrate::parse_task_arg(t))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        orchestrate::InlineJobSpec {
+            name: name.clone(),
+            project_dir,
+            agent: None,
+            base_branch: None,
+            handoff_dir: None,
+            setup_cmd: None,
+            test_cmd: None,
+            task_timeout_secs: None,
+            max_retries: None,
+            stop_on: None,
+            continue_session: None,
+            dependency_mode: None,
+            tasks: parsed_tasks,
+        }
+    };
+    if agent.is_some() {
+        spec.agent = agent;
+    }
+    let init = orchestrate::materialize_spec(&cfg, &spec, name.as_deref(), None, force, false)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&init).map_err(|e| e.to_string())?);
+    } else {
+        println!("Initialized job '{}' at {}", init.job_name, init.job_dir);
+    }
+    Ok(())
+}
+
+fn handle_validate(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+
+    let mut job_input: Option<String> = None;
+    let mut spec_arg: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut handoff: Option<String> = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--job" => {
+                i += 1;
+                job_input = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+            }
+            "--spec" => {
+                i += 1;
+                spec_arg = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --spec".to_string())?);
+            }
+            "--agent" => {
+                i += 1;
+                agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+            }
+            "--branch" => {
+                i += 1;
+                branch = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --branch".to_string())?);
+            }
+            "--handoff" => {
+                i += 1;
+                handoff = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --handoff".to_string())?);
+            }
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && job_input.is_none() => job_input = Some(other.to_string()),
+            other => return Err(format!("Unknown /validate option: {other}")),
+        }
+        i += 1;
+    }
+
+    let spec = match spec_arg {
+        Some(ref sa) => Some(orchestrate::read_spec_input(sa)?),
+        None => None,
+    };
+    let report = orchestrate::validate_job(
+        &cfg,
+        job_input.as_deref(),
+        spec.as_ref(),
+        agent.as_deref(),
+        branch.as_deref(),
+        handoff.as_deref(),
+    );
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_validation_report(&report);
+    }
+    Ok(())
+}
+
+fn handle_status(config_override: Option<&Path>, args: &[String]) -> Result<(), String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let logs_root = Path::new(&cfg.logs_dir);
+
+    let mut target: Option<String> = None;
+    let mut run: Option<u32> = None;
+    let mut all = false;
+    let mut compact = false;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--run" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+            }
+            "--all" => all = true,
+            "--compact" => compact = true,
+            "--json" => json_output = true,
+            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other => return Err(format!("Unknown /status option: {other}")),
+        }
+        i += 1;
+    }
+
+    if all || target.is_none() {
+        let states = orchestrate::collect_job_states(logs_root);
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "jobs": states })).map_err(|e| e.to_string())?);
+        } else {
+            orchestrate::print_status_list(&states);
+        }
+        return Ok(());
+    }
+
+    let state = orchestrate::resolve_job_state(logs_root, target.as_deref().unwrap_or(""), run)?;
+    if compact {
+        let handoff = orchestrate::read_compact_handoff(&state)?;
+        println!("{}", serde_json::to_string_pretty(&handoff).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+    } else {
+        orchestrate::print_status_detail(&state);
     }
     Ok(())
 }
@@ -563,6 +889,9 @@ pub fn run_shell(config_override: Option<&Path>) -> Result<(), String> {
             "config" => handle_config(config_override, args),
             "run" => handle_run(config_override, args),
             "resume" => handle_resume(config_override, args),
+            "init" => handle_init(config_override, args),
+            "validate" => handle_validate(config_override, args),
+            "status" => handle_status(config_override, args),
             "health" => handle_health(config_override),
             "history" | "logs" | "runs" => handle_history(config_override, args),
             "jobs" => handle_jobs(config_override),

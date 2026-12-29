@@ -195,6 +195,18 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
         base_dir: base_dir.to_string_lossy().to_string(),
         jobs_dir: jobs_dir.clone(),
         logs_dir: logs_dir.clone(),
+        on_complete_cmd: existing
+            .as_ref()
+            .map(|c| c.on_complete_cmd.clone())
+            .unwrap_or_default(),
+        webhook_url: existing
+            .as_ref()
+            .map(|c| c.webhook_url.clone())
+            .unwrap_or_default(),
+        notify_on_complete: existing
+            .as_ref()
+            .map(|c| c.notify_on_complete)
+            .unwrap_or(false),
         agent_profiles: existing
             .map(|c| c.agent_profiles)
             .unwrap_or_else(default_agent_profiles),

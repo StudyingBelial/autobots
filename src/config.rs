@@ -70,6 +70,12 @@ pub struct Config {
     pub jobs_dir: String,
     #[serde(default)]
     pub logs_dir: String,
+    #[serde(default)]
+    pub on_complete_cmd: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub notify_on_complete: bool,
     #[serde(default = "default_agent_profiles")]
     pub agent_profiles: BTreeMap<String, AgentProfile>,
 }
@@ -375,6 +381,23 @@ pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("skills_dir:          {}", cfg.skills_dir);
     println!("jobs_dir:            {}", cfg.jobs_dir);
     println!("logs_dir:            {}", cfg.logs_dir);
+    println!(
+        "on_complete_cmd:     {}",
+        if cfg.on_complete_cmd.trim().is_empty() {
+            "(none)"
+        } else {
+            &cfg.on_complete_cmd
+        }
+    );
+    println!(
+        "webhook_url:         {}",
+        if cfg.webhook_url.trim().is_empty() {
+            "(none)"
+        } else {
+            &cfg.webhook_url
+        }
+    );
+    println!("notify_on_complete:  {}", cfg.notify_on_complete);
     let profile_names: Vec<&str> = cfg.agent_profiles.keys().map(String::as_str).collect();
     println!(
         "agent_profiles:      {}",
@@ -678,9 +701,20 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
             }
             cfg.logs_dir = val.to_string();
         }
+        "on_complete_cmd" => cfg.on_complete_cmd = clearable.to_string(),
+        "webhook_url" => cfg.webhook_url = clearable.to_string(),
+        "notify_on_complete" => match val.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => cfg.notify_on_complete = true,
+            "false" | "0" | "no" | "off" => cfg.notify_on_complete = false,
+            _ => {
+                return Err(
+                    "notify_on_complete must be a boolean ('true' or 'false').".to_string(),
+                )
+            }
+        },
         other => {
             return Err(format!(
-                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, max_retries, retry_stop_on, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir"
+                "Unknown config key '{other}'. Valid keys: model_load_bat, model_name, model_base_url, model_health_url, model_provider, model_api, model_api_key, model_start_timeout, task_timeout_secs, max_retries, retry_stop_on, root_sandbox_dir, handoff_dir, base_branch, dependency_mode, jobs_dir, agents_dir, skills_dir, logs_dir, on_complete_cmd, webhook_url, notify_on_complete"
             ));
         }
     }
@@ -783,6 +817,9 @@ mod tests {
             base_dir: "base".to_string(),
             jobs_dir: "jobs".to_string(),
             logs_dir: "logs".to_string(),
+            on_complete_cmd: String::new(),
+            webhook_url: String::new(),
+            notify_on_complete: false,
             agent_profiles: default_agent_profiles(),
         }
     }
@@ -903,5 +940,30 @@ mod tests {
         let err = update_config_value(&mut cfg, "nope", "x").unwrap_err();
         assert!(err.contains("max_retries"));
         assert!(err.contains("retry_stop_on"));
+    }
+
+    #[test]
+    fn callback_config_keys_update_and_clear() {
+        let mut cfg = test_config();
+        update_config_value(&mut cfg, "on_complete_cmd", "echo done").unwrap();
+        assert_eq!(cfg.on_complete_cmd, "echo done");
+        update_config_value(&mut cfg, "on_complete_cmd", "-").unwrap();
+        assert_eq!(cfg.on_complete_cmd, "");
+
+        update_config_value(&mut cfg, "webhook_url", "http://127.0.0.1:9000/hook").unwrap();
+        assert_eq!(cfg.webhook_url, "http://127.0.0.1:9000/hook");
+        update_config_value(&mut cfg, "webhook_url", "-").unwrap();
+        assert_eq!(cfg.webhook_url, "");
+
+        update_config_value(&mut cfg, "notify_on_complete", "true").unwrap();
+        assert!(cfg.notify_on_complete);
+        update_config_value(&mut cfg, "notify_on_complete", "false").unwrap();
+        assert!(!cfg.notify_on_complete);
+        assert!(update_config_value(&mut cfg, "notify_on_complete", "maybe").is_err());
+
+        let err = update_config_value(&mut cfg, "bad", "x").unwrap_err();
+        for key in ["on_complete_cmd", "webhook_url", "notify_on_complete"] {
+            assert!(err.contains(key), "missing {key} in error: {err}");
+        }
     }
 }

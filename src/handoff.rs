@@ -2,11 +2,13 @@ use crate::audit::TaskAudit;
 use crate::config::DependencyMode;
 use crate::git::strip_win_prefix;
 use crate::history::{
-    compute_overall_status, exit_code_for_status, write_run_summary, AttemptSummary, RunSummary,
-    TaskSummary,
+    compute_overall_status, exit_code_for_status, make_job_id, write_run_summary, AttemptSummary,
+    RunSummary, TaskSummary,
 };
 use crate::sandbox::RunResult;
 use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +64,281 @@ pub struct HandoffReport {
     pub run_log_dir: PathBuf,
     pub setup_stage: Option<StageRecord>,
     pub tasks: Vec<TaskRecord>,
+}
+
+// --- compact machine-readable handoff ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactCounts {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub reused: usize,
+    pub unsecure: usize,
+    pub merge_failed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactDiffStat {
+    pub task: String,
+    pub stat: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactFailingTest {
+    pub task: String,
+    pub result: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactTaskSummary {
+    pub name: String,
+    pub agent: String,
+    #[serde(default)]
+    pub model: String,
+    pub passed: bool,
+    pub process: String,
+    pub worker_status: String,
+    pub security: String,
+    pub test_result: String,
+    pub branch: String,
+    pub attempts: u32,
+    pub reused: bool,
+    pub skipped: bool,
+    pub merge_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_bounds_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactHandoff {
+    pub schema_version: String,
+    pub job_id: String,
+    pub job_name: String,
+    pub run_number: u32,
+    pub timestamp: String,
+    pub overall_status: String,
+    pub exit_code: u8,
+    pub security: String,
+    pub base_branch: String,
+    pub job_branch: String,
+    pub total_retries: u32,
+    pub setup_failed: bool,
+    pub counts: CompactCounts,
+    pub changed_files: Vec<String>,
+    pub diff_stats: Vec<CompactDiffStat>,
+    pub failing_tests: Vec<CompactFailingTest>,
+    pub tasks: Vec<CompactTaskSummary>,
+    pub next_step_hints: Vec<String>,
+    pub handoff_path: String,
+    pub compact_handoff_path: String,
+    pub summary_path: String,
+    pub log_dir: String,
+}
+
+fn build_next_step_hints(
+    summary: &RunSummary,
+    tasks: &[CompactTaskSummary],
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    match summary.overall_status.as_str() {
+        "PASS" => {
+            if !summary.job_branch.trim().is_empty() {
+                hints.push(format!(
+                    "Review and merge '{}' into '{}' when ready.",
+                    summary.job_branch, summary.base_branch
+                ));
+            }
+            hints.push(format!(
+                "Inspect markdown handoff at '{}' for full details.",
+                summary.handoff_path
+            ));
+        }
+        "SETUP_FAILED" => {
+            hints.push(format!(
+                "Fix setup_cmd failure in '{}' logs, then re-run: automationjob resume {}",
+                summary.log_dir, summary.job_id
+            ));
+        }
+        "UNSECURE" => {
+            let flagged: Vec<&str> = tasks
+                .iter()
+                .filter(|t| !t.security.eq_ignore_ascii_case("SECURE"))
+                .map(|t| t.name.as_str())
+                .collect();
+            hints.push(format!(
+                "Inspect unsecure task branch(es) [{}] before merging or resuming.",
+                flagged.join(", ")
+            ));
+            hints.push(format!(
+                "After resolving bounds violations, resume with: automationjob resume {}",
+                summary.job_id
+            ));
+        }
+        "FAIL" => {
+            let failing: Vec<&str> = tasks
+                .iter()
+                .filter(|t| !t.passed)
+                .map(|t| t.name.as_str())
+                .collect();
+            if !failing.is_empty() {
+                hints.push(format!(
+                    "Failed/incomplete tasks: {}.",
+                    failing.join(", ")
+                ));
+            }
+            hints.push(format!(
+                "Re-run only failed/blocked tasks with: automationjob resume {}",
+                summary.job_id
+            ));
+        }
+        _ => {
+            hints.push(format!(
+                "Inspect logs in '{}' for error details.",
+                summary.log_dir
+            ));
+        }
+    }
+    hints
+}
+
+fn build_compact_handoff(
+    report: &HandoffReport,
+    summary: &RunSummary,
+    compact_path: &Path,
+    summary_path: &Path,
+) -> CompactHandoff {
+    let mut changed_set = BTreeSet::new();
+    let mut diff_stats = Vec::new();
+    let mut failing_tests = Vec::new();
+    let mut compact_tasks = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut reused = 0usize;
+    let mut unsecure = 0usize;
+    let mut merge_failed = 0usize;
+
+    for (task, ts) in report.tasks.iter().zip(summary.tasks.iter()) {
+        for f in &task.audit.changed_files {
+            changed_set.insert(f.clone());
+        }
+        let stat_trimmed = task.diff_stat.trim();
+        if !stat_trimmed.is_empty() {
+            diff_stats.push(CompactDiffStat {
+                task: task.name.clone(),
+                stat: stat_trimmed.to_string(),
+            });
+        }
+        if let Some(ref tr) = task.test_result {
+            if !tr.success() {
+                let mut combined = String::new();
+                let out_tail = tail_lines(&tr.stdout, 15);
+                let err_tail = tail_lines(&tr.stderr, 15);
+                if !out_tail.is_empty() {
+                    combined.push_str(&out_tail);
+                }
+                if !err_tail.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&err_tail);
+                }
+                failing_tests.push(CompactFailingTest {
+                    task: task.name.clone(),
+                    result: fmt_exit(tr),
+                    excerpt: combined,
+                });
+            }
+        }
+
+        let is_passed = ts.passed_cleanly();
+        if is_passed {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+        if ts.skipped {
+            skipped += 1;
+        }
+        if ts.reused {
+            reused += 1;
+        }
+        if !task.audit.secure {
+            unsecure += 1;
+        }
+        if ts.merge_failed {
+            merge_failed += 1;
+        }
+
+        compact_tasks.push(CompactTaskSummary {
+            name: ts.name.clone(),
+            agent: ts.agent_name.clone(),
+            model: ts.model_name.clone(),
+            passed: is_passed,
+            process: ts.process.clone(),
+            worker_status: ts.worker_status.clone(),
+            security: ts.security.clone(),
+            test_result: ts.test_result.clone(),
+            branch: ts.branch.clone(),
+            attempts: ts.attempts,
+            reused: ts.reused,
+            skipped: ts.skipped,
+            merge_failed: ts.merge_failed,
+            stopped_reason: ts.stopped_reason.clone(),
+            out_of_bounds_files: task.audit.out_of_bounds_files.clone(),
+        });
+    }
+
+    let next_step_hints = build_next_step_hints(summary, &compact_tasks);
+
+    CompactHandoff {
+        schema_version: "1".to_string(),
+        job_id: summary.job_id.clone(),
+        job_name: summary.job_name.clone(),
+        run_number: summary.run_number,
+        timestamp: summary.timestamp.clone(),
+        overall_status: summary.overall_status.clone(),
+        exit_code: summary.exit_code,
+        security: summary.security.clone(),
+        base_branch: summary.base_branch.clone(),
+        job_branch: summary.job_branch.clone(),
+        total_retries: summary.total_retries,
+        setup_failed: summary.setup_failed,
+        counts: CompactCounts {
+            total: compact_tasks.len(),
+            passed,
+            failed,
+            skipped,
+            reused,
+            unsecure,
+            merge_failed,
+        },
+        changed_files: changed_set.into_iter().collect(),
+        diff_stats,
+        failing_tests,
+        tasks: compact_tasks,
+        next_step_hints,
+        handoff_path: summary.handoff_path.clone(),
+        compact_handoff_path: strip_win_prefix(compact_path).to_string_lossy().to_string(),
+        summary_path: strip_win_prefix(summary_path).to_string_lossy().to_string(),
+        log_dir: summary.log_dir.clone(),
+    }
+}
+
+pub fn write_compact_handoff_file(path: &Path, compact: &CompactHandoff) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+    }
+    let content = serde_json::to_string_pretty(compact)
+        .map_err(|e| format!("Failed to serialize compact handoff: {e}"))?;
+    fs::write(path, format!("{content}\n"))
+        .map_err(|e| format!("Failed to write compact handoff {}: {e}", path.display()))
 }
 
 // --- rendering ---
@@ -402,7 +679,14 @@ pub fn write_handoff(
     );
     let exit_code = exit_code_for_status(&overall_status);
 
+    let job_id = make_job_id(&report.job_name, report.run_number);
+    let compact_file_name = format!("{}_{}_run-{}.compact.json", report.job_name, date_str, report.run_number);
+    let compact_log_path = run_log_dir.join("handoff.compact.json");
+    let compact_primary_path = handoff_dir.join(&compact_file_name);
+    let summary_path = run_log_dir.join("summary.json");
+
     let summary = RunSummary {
+        job_id,
         job_name: report.job_name.clone(),
         job_dir: strip_win_prefix(&report.job_dir).to_string_lossy().to_string(),
         run_number: report.run_number,
@@ -427,9 +711,14 @@ pub fn write_handoff(
         root_sandbox_dir: report.root_sandbox_dir.clone(),
         log_dir: strip_win_prefix(&report.run_log_dir).to_string_lossy().to_string(),
         handoff_path: strip_win_prefix(&primary_path).to_string_lossy().to_string(),
+        compact_handoff_path: strip_win_prefix(&compact_log_path).to_string_lossy().to_string(),
         tasks: summary_tasks,
     };
     write_run_summary(run_log_dir, &summary)?;
+
+    let compact = build_compact_handoff(report, &summary, &compact_log_path, &summary_path);
+    write_compact_handoff_file(&compact_log_path, &compact)?;
+    write_compact_handoff_file(&compact_primary_path, &compact)?;
 
     Ok((primary_path, log_copy_path, summary))
 }
@@ -655,6 +944,21 @@ mod tests {
         assert!(md.contains("reused (run-1)"));
         assert!(md.contains("### Attempt History"));
         assert!(md.contains("continued"));
+
+        assert_eq!(summary.job_id, "demo__run-2");
+        let compact_path = Path::new(&summary.compact_handoff_path);
+        assert!(compact_path.is_file());
+        let compact: CompactHandoff =
+            serde_json::from_str(&fs::read_to_string(compact_path).unwrap()).unwrap();
+        assert_eq!(compact.schema_version, "1");
+        assert_eq!(compact.job_id, "demo__run-2");
+        assert_eq!(compact.overall_status, "PASS");
+        assert_eq!(compact.counts.total, 2);
+        assert_eq!(compact.counts.passed, 2);
+        assert_eq!(compact.counts.reused, 1);
+        assert_eq!(compact.changed_files, vec!["src/main.rs"]);
+        assert_eq!(compact.diff_stats.len(), 1);
+        assert!(!compact.next_step_hints.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

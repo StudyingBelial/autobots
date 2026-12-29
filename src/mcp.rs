@@ -1,0 +1,505 @@
+use crate::agents;
+use crate::config::{load_config, parse_stop_conditions, resolve_config_path, DependencyMode};
+use crate::git::strip_win_prefix;
+use crate::history;
+use crate::job;
+use crate::orchestrate::{self, InlineJobSpec};
+use crate::runner;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+// --- stdio JSON-RPC 2.0 MCP server ---
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "automationjob_list_jobs",
+            "description": "List jobs configured in automationjob's jobs directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "automationjob_list_agents",
+            "description": "List available Pi agents across base and extra agent directories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "automationjob_health",
+            "description": "Check whether the configured local model server endpoint is reachable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "automationjob_init_job",
+            "description": "Scaffold a job folder and instructions from an inline job spec without manual folder authoring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "description": "Inline job spec containing name, project_dir, tasks (with name and instructions), and optional overrides."
+                    },
+                    "name": { "type": "string", "description": "Optional job name override." },
+                    "force": { "type": "boolean", "description": "Overwrite existing job directory if true." }
+                },
+                "required": ["spec"]
+            }
+        },
+        {
+            "name": "automationjob_validate_job",
+            "description": "Pre-flight validate an existing job or inline job spec (manifest, git state, base branch, bounds, agent resolution, dependencies) without running Pi.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "Job name or directory path." },
+                    "spec": { "type": "object", "description": "Inline job spec JSON object." },
+                    "agent": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "handoff": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "automationjob_run_job",
+            "description": "Submit a job by name/path or inline spec. Defaults to detach=true for cold orchestration, returning immediately with job_id and status_path. Completion callbacks receive AUTOMATIONJOB_* env vars.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "Existing job name or path." },
+                    "spec": { "type": "object", "description": "Inline job spec (materialized automatically)." },
+                    "agent": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "handoff": { "type": "string" },
+                    "max_retries": { "type": "integer", "minimum": 0 },
+                    "stop_on": { "type": "string", "description": "Comma-separated stop conditions or 'none'." },
+                    "no_continue_session": { "type": "boolean" },
+                    "no_model_start": { "type": "boolean" },
+                    "detach": { "type": "boolean", "default": true },
+                    "on_complete": { "type": "string", "description": "PowerShell command executed upon completion." },
+                    "sentinel": { "type": "string", "description": "File path to write compact handoff JSON sentinel on completion." },
+                    "webhook": { "type": "string", "description": "HTTP URL to POST compact handoff JSON on completion." },
+                    "notify": { "type": "boolean", "description": "Show desktop notification on completion." }
+                }
+            }
+        },
+        {
+            "name": "automationjob_resume_job",
+            "description": "Resume a previous run, reusing cleanly passed tasks and re-running failed/blocked ones. Defaults to detach=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Job name, job_id, or log directory path." },
+                    "run": { "type": "integer", "minimum": 1 },
+                    "log_dir": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "max_retries": { "type": "integer", "minimum": 0 },
+                    "stop_on": { "type": "string" },
+                    "no_continue_session": { "type": "boolean" },
+                    "no_model_start": { "type": "boolean" },
+                    "detach": { "type": "boolean", "default": true },
+                    "on_complete": { "type": "string" },
+                    "sentinel": { "type": "string" },
+                    "webhook": { "type": "string" },
+                    "notify": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "automationjob_status",
+            "description": "Check live or finished job status by job_id/job_name/log_dir, or list all jobs when target is omitted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "job_id (e.g. demo__run-1), job name, or log dir path." },
+                    "run": { "type": "integer", "minimum": 1 },
+                    "compact": { "type": "boolean", "description": "If true and target is finished, return compact handoff JSON instead." }
+                }
+            }
+        },
+        {
+            "name": "automationjob_get_handoff",
+            "description": "Fetch the compact machine-readable handoff JSON (and optionally markdown handoff) for a finished run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "job_id, job name, or log dir path." },
+                    "run": { "type": "integer", "minimum": 1 },
+                    "include_markdown": { "type": "boolean", "default": false }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "automationjob_history",
+            "description": "List recent runs or inspect a single run summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "default": 20 }
+                }
+            }
+        }
+    ])
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_u32(args: &Value, key: &str) -> Option<u32> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn parse_inline_spec(val: &Value) -> Result<InlineJobSpec, String> {
+    serde_json::from_value::<InlineJobSpec>(val.clone())
+        .map_err(|e| format!("Invalid 'spec' object: {e}"))
+}
+
+fn call_tool(
+    config_override: Option<&Path>,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let cfg_path = resolve_config_path(config_override)?;
+    let cfg = load_config(&cfg_path)?;
+
+    match name {
+        "automationjob_list_jobs" => {
+            let jobs = job::list_jobs(Path::new(&cfg.jobs_dir));
+            Ok(json!({ "jobs_dir": cfg.jobs_dir, "jobs": jobs }))
+        }
+        "automationjob_list_agents" => {
+            let list = agents::list_agents_multi(Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
+            let items: Vec<Value> = list
+                .iter()
+                .map(|a| {
+                    let profile = agents::resolve_profile(&cfg, a);
+                    json!({
+                        "name": a.name,
+                        "dir": strip_win_prefix(&a.dir).to_string_lossy(),
+                        "has_agents_md": a.has_agents_md,
+                        "summary": a.summary,
+                        "profile": profile,
+                    })
+                })
+                .collect();
+            Ok(json!({ "agents_dir": cfg.agents_dir, "agents": items }))
+        }
+        "automationjob_health" => Ok(runner::check_model_health_json(&cfg)),
+        "automationjob_init_job" => {
+            let spec_val = args
+                .get("spec")
+                .ok_or_else(|| "Missing required argument 'spec'.".to_string())?;
+            let spec = parse_inline_spec(spec_val)?;
+            let name_ov = opt_str(args, "name");
+            let force = opt_bool(args, "force").unwrap_or(false);
+            let init = orchestrate::materialize_spec(&cfg, &spec, name_ov, None, force, false)?;
+            serde_json::to_value(&init).map_err(|e| e.to_string())
+        }
+        "automationjob_validate_job" => {
+            let spec = match args.get("spec") {
+                Some(v) if !v.is_null() => Some(parse_inline_spec(v)?),
+                _ => None,
+            };
+            let report = orchestrate::validate_job(
+                &cfg,
+                opt_str(args, "job"),
+                spec.as_ref(),
+                opt_str(args, "agent"),
+                opt_str(args, "branch"),
+                opt_str(args, "handoff"),
+            );
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        "automationjob_run_job" => {
+            let materialized_job_dir = if let Some(spec_val) = args.get("spec").filter(|v| !v.is_null()) {
+                let spec = parse_inline_spec(spec_val)?;
+                let init = orchestrate::materialize_spec(&cfg, &spec, None, None, false, true)?;
+                Some(init.job_dir)
+            } else {
+                None
+            };
+            let effective_job = materialized_job_dir
+                .as_deref()
+                .or_else(|| opt_str(args, "job"))
+                .ok_or_else(|| "Provide either 'job' or 'spec'.".to_string())?;
+
+            let parsed_stop_on = match opt_str(args, "stop_on") {
+                Some(raw) => Some(parse_stop_conditions(raw)?),
+                None => None,
+            };
+            let detach = opt_bool(args, "detach").unwrap_or(true);
+            let opts = runner::RunOptions {
+                config_override,
+                agent_override: opt_str(args, "agent"),
+                job_override: Some(effective_job),
+                branch_override: opt_str(args, "branch"),
+                handoff_override: opt_str(args, "handoff"),
+                max_retries_override: opt_u32(args, "max_retries"),
+                stop_on_override: parsed_stop_on.as_deref(),
+                no_continue_session: opt_bool(args, "no_continue_session").unwrap_or(false),
+                no_model_start: opt_bool(args, "no_model_start").unwrap_or(false),
+                shutdown_override: Some(false),
+                non_interactive: true,
+                json_output: true,
+                on_complete_override: opt_str(args, "on_complete"),
+                sentinel_override: opt_str(args, "sentinel"),
+                webhook_override: opt_str(args, "webhook"),
+                notify_override: opt_bool(args, "notify"),
+                preallocated_run: None,
+            };
+
+            if detach {
+                let state = runner::detach_run(&opts)?;
+                serde_json::to_value(&state).map_err(|e| e.to_string())
+            } else {
+                let summary = runner::run_job(&opts)?;
+                serde_json::to_value(&summary).map_err(|e| e.to_string())
+            }
+        }
+        "automationjob_resume_job" => {
+            let parsed_stop_on = match opt_str(args, "stop_on") {
+                Some(raw) => Some(parse_stop_conditions(raw)?),
+                None => None,
+            };
+            let detach = opt_bool(args, "detach").unwrap_or(true);
+            let log_dir_buf = opt_str(args, "log_dir").map(PathBuf::from);
+            let opts = runner::ResumeOptions {
+                config_override,
+                target: opt_str(args, "target"),
+                run_number: opt_u32(args, "run"),
+                log_dir_override: log_dir_buf.as_deref(),
+                agent_override: opt_str(args, "agent"),
+                max_retries_override: opt_u32(args, "max_retries"),
+                stop_on_override: parsed_stop_on.as_deref(),
+                no_continue_session: opt_bool(args, "no_continue_session").unwrap_or(false),
+                no_model_start: opt_bool(args, "no_model_start").unwrap_or(false),
+                shutdown_override: Some(false),
+                non_interactive: true,
+                json_output: true,
+                on_complete_override: opt_str(args, "on_complete"),
+                sentinel_override: opt_str(args, "sentinel"),
+                webhook_override: opt_str(args, "webhook"),
+                notify_override: opt_bool(args, "notify"),
+                preallocated_run: None,
+            };
+            if detach {
+                let state = runner::detach_resume(&opts)?;
+                serde_json::to_value(&state).map_err(|e| e.to_string())
+            } else {
+                let summary = runner::resume_job(&opts)?;
+                serde_json::to_value(&summary).map_err(|e| e.to_string())
+            }
+        }
+        "automationjob_status" => {
+            let logs_root = Path::new(&cfg.logs_dir);
+            if let Some(target) = opt_str(args, "target") {
+                let state = orchestrate::resolve_job_state(logs_root, target, opt_u32(args, "run"))?;
+                if opt_bool(args, "compact").unwrap_or(false) && state.state == "finished" {
+                    let compact = orchestrate::read_compact_handoff(&state)?;
+                    return serde_json::to_value(&compact).map_err(|e| e.to_string());
+                }
+                serde_json::to_value(&state).map_err(|e| e.to_string())
+            } else {
+                let states = orchestrate::collect_job_states(logs_root);
+                Ok(json!({ "jobs": states }))
+            }
+        }
+        "automationjob_get_handoff" => {
+            let target = opt_str(args, "target")
+                .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
+            let state = orchestrate::resolve_job_state(
+                Path::new(&cfg.logs_dir),
+                target,
+                opt_u32(args, "run"),
+            )?;
+            let compact = orchestrate::read_compact_handoff(&state)?;
+            let mut out = serde_json::to_value(&compact).map_err(|e| e.to_string())?;
+            if opt_bool(args, "include_markdown").unwrap_or(false) {
+                if let Some(ref hp) = state.handoff_path {
+                    if let Ok(md) = fs::read_to_string(hp) {
+                        out["markdown"] = Value::String(md);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        "automationjob_history" => {
+            let limit = opt_u32(args, "limit").unwrap_or(20) as usize;
+            let mut runs = history::collect_runs(Path::new(&cfg.logs_dir));
+            runs.truncate(limit);
+            Ok(json!({ "runs": runs }))
+        }
+        other => Err(format!("Unknown MCP tool '{other}'.")),
+    }
+}
+
+pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Option<Value> {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+            }));
+        }
+    };
+
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications (no id) do not receive a response.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap();
+
+    match method {
+        "initialize" => {
+            let protocol = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "automationjob",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": tool_definitions() }
+        })),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match call_tool(config_override, tool_name, &tool_args) {
+                Ok(val) => {
+                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "isError": false
+                        }
+                    }))
+                }
+                Err(err) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err }],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        other => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {other}") }
+        })),
+    }
+}
+
+pub fn run_mcp_server(config_override: Option<&Path>) -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| format!("Failed reading MCP stdin: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_message(config_override, trimmed) {
+            let out = serde_json::to_string(&resp)
+                .map_err(|e| format!("Failed serializing MCP response: {e}"))?;
+            writeln!(stdout, "{out}").map_err(|e| format!("Failed writing MCP stdout: {e}"))?;
+            stdout
+                .flush()
+                .map_err(|e| format!("Failed flushing MCP stdout: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// Keep DependencyMode imported for future spec schema extensions without dead warnings.
+#[allow(dead_code)]
+fn _dependency_mode_marker(_: DependencyMode) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_initialize_and_tools_list_respond_valid_jsonrpc() {
+        let init = handle_jsonrpc_message(
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        )
+        .unwrap();
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(init["result"]["serverInfo"]["name"], "automationjob");
+
+        let notif = handle_jsonrpc_message(
+            None,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert!(notif.is_none());
+
+        let tools = handle_jsonrpc_message(
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert!(list.iter().any(|t| t["name"] == "automationjob_run_job"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_status"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_get_handoff"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_validate_job"));
+        assert!(list.iter().any(|t| t["name"] == "automationjob_init_job"));
+
+        let unknown = handle_jsonrpc_message(
+            None,
+            r#"{"jsonrpc":"2.0","id":3,"method":"does/not/exist"}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown["error"]["code"], -32601);
+    }
+}

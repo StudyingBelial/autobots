@@ -6,6 +6,8 @@ mod git;
 mod handoff;
 mod history;
 mod job;
+mod mcp;
+mod orchestrate;
 mod runner;
 mod sandbox;
 mod setup;
@@ -54,6 +56,71 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    Init {
+        #[arg(value_name = "NAME")]
+        name: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        handoff: Option<String>,
+        #[arg(long)]
+        setup_cmd: Option<String>,
+        #[arg(long)]
+        test_cmd: Option<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        max_retries: Option<u32>,
+        #[arg(long)]
+        stop_on: Option<String>,
+        #[arg(long)]
+        dependency_mode: Option<String>,
+        #[arg(long)]
+        no_continue_session: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Validate {
+        #[arg(value_name = "JOB")]
+        job_pos: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        handoff: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+        #[arg(long)]
+        run: Option<u32>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        compact: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Mcp,
     Run {
         #[arg(value_name = "JOB")]
         job_pos: Option<String>,
@@ -61,6 +128,8 @@ enum Commands {
         agent: Option<String>,
         #[arg(long)]
         job: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
         #[arg(long)]
         branch: Option<String>,
         #[arg(long)]
@@ -77,6 +146,22 @@ enum Commands {
         shutdown: bool,
         #[arg(long)]
         no_shutdown: bool,
+        #[arg(long)]
+        detach: bool,
+        #[arg(long)]
+        on_complete: Option<String>,
+        #[arg(long)]
+        sentinel: Option<String>,
+        #[arg(long)]
+        webhook: Option<String>,
+        #[arg(long)]
+        notify: bool,
+        #[arg(long)]
+        no_notify: bool,
+        #[arg(long, hide = true)]
+        worker_run_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        worker_run_number: Option<u32>,
         #[arg(long, short = 'y', alias = "yes")]
         non_interactive: bool,
         #[arg(long)]
@@ -103,6 +188,22 @@ enum Commands {
         shutdown: bool,
         #[arg(long)]
         no_shutdown: bool,
+        #[arg(long)]
+        detach: bool,
+        #[arg(long)]
+        on_complete: Option<String>,
+        #[arg(long)]
+        sentinel: Option<String>,
+        #[arg(long)]
+        webhook: Option<String>,
+        #[arg(long)]
+        notify: bool,
+        #[arg(long)]
+        no_notify: bool,
+        #[arg(long, hide = true)]
+        worker_run_dir: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        worker_run_number: Option<u32>,
         #[arg(long, short = 'y', alias = "yes")]
         non_interactive: bool,
         #[arg(long)]
@@ -340,21 +441,333 @@ fn emit_json_or_stderr(err: &str, json: bool) -> ExitCode {
     ExitCode::from(history::EXIT_ERROR)
 }
 
+fn emit_state_result(result: Result<orchestrate::JobState, String>, json: bool) -> ExitCode {
+    match result {
+        Ok(state) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!("Submitted detached job: {}", state.job_id);
+                println!("State:       {}", state.state);
+                if let Some(pid) = state.pid {
+                    println!("PID:         {pid}");
+                }
+                println!("Status file: {}", state.status_path);
+                println!("Logs:        {}", state.log_dir);
+                println!("Check with:  automationjob status {}", state.job_id);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => emit_json_or_stderr(&err, json),
+    }
+}
+
+fn handle_init_cli(
+    config_override: Option<&std::path::Path>,
+    name: Option<String>,
+    project: Option<String>,
+    tasks: Vec<String>,
+    spec_arg: Option<String>,
+    out_dir: Option<PathBuf>,
+    agent: Option<String>,
+    branch: Option<String>,
+    handoff: Option<String>,
+    setup_cmd: Option<String>,
+    test_cmd: Option<String>,
+    timeout: Option<u64>,
+    max_retries: Option<u32>,
+    stop_on: Option<String>,
+    dependency_mode: Option<String>,
+    no_continue_session: bool,
+    force: bool,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+
+    let mut spec = if let Some(ref sa) = spec_arg {
+        orchestrate::read_spec_input(sa)?
+    } else {
+        let project_dir = project
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Provide --project <dir> or --spec <file|->.".to_string())?;
+        let parsed_tasks = if tasks.is_empty() {
+            vec![orchestrate::parse_task_arg("impl")?]
+        } else {
+            let mut out = Vec::new();
+            for t in &tasks {
+                out.push(orchestrate::parse_task_arg(t)?);
+            }
+            out
+        };
+        orchestrate::InlineJobSpec {
+            name: name.clone(),
+            project_dir,
+            agent: None,
+            base_branch: None,
+            handoff_dir: None,
+            setup_cmd: None,
+            test_cmd: None,
+            task_timeout_secs: None,
+            max_retries: None,
+            stop_on: None,
+            continue_session: None,
+            dependency_mode: None,
+            tasks: parsed_tasks,
+        }
+    };
+
+    if agent.is_some() {
+        spec.agent = agent;
+    }
+    if branch.is_some() {
+        spec.base_branch = branch;
+    }
+    if handoff.is_some() {
+        spec.handoff_dir = handoff;
+    }
+    if setup_cmd.is_some() {
+        spec.setup_cmd = setup_cmd;
+    }
+    if test_cmd.is_some() {
+        spec.test_cmd = test_cmd;
+    }
+    if timeout.is_some() {
+        spec.task_timeout_secs = timeout;
+    }
+    if max_retries.is_some() {
+        spec.max_retries = max_retries;
+    }
+    if let Some(ref so) = stop_on {
+        spec.stop_on = Some(config::parse_stop_conditions(so)?);
+    }
+    if let Some(ref dm) = dependency_mode {
+        spec.dependency_mode = match dm.trim().to_ascii_lowercase().as_str() {
+            "separate" => Some(config::DependencyMode::Separate),
+            "dependent_auto_merge" => Some(config::DependencyMode::DependentAutoMerge),
+            other => {
+                return Err(format!(
+                    "Invalid --dependency-mode '{other}'. Use 'separate' or 'dependent_auto_merge'."
+                ))
+            }
+        };
+    }
+    if no_continue_session {
+        spec.continue_session = Some(false);
+    }
+
+    let init = orchestrate::materialize_spec(
+        &cfg,
+        &spec,
+        name.as_deref(),
+        out_dir.as_deref(),
+        force,
+        false,
+    )?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&init).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Initialized job: {}", init.job_name);
+        println!("Directory:       {}", init.job_dir);
+        println!("Manifest:        {}", init.manifest_path);
+        println!("Tasks:           {}", init.tasks.join(", "));
+    }
+    Ok(())
+}
+
+fn handle_validate_cli(
+    config_override: Option<&std::path::Path>,
+    job_input: Option<&str>,
+    spec_arg: Option<&str>,
+    agent: Option<&str>,
+    branch: Option<&str>,
+    handoff: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let cfg = match config::resolve_config_path(config_override).and_then(|p| config::load_config(&p)) {
+        Ok(c) => c,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    let spec = match spec_arg {
+        Some(sa) => match orchestrate::read_spec_input(sa) {
+            Ok(s) => Some(s),
+            Err(e) => return emit_json_or_stderr(&e, json),
+        },
+        None => None,
+    };
+    let report = orchestrate::validate_job(&cfg, job_input, spec.as_ref(), agent, branch, handoff);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        orchestrate::print_validation_report(&report);
+    }
+    if report.valid {
+        ExitCode::from(history::EXIT_PASS)
+    } else {
+        ExitCode::from(history::EXIT_FAIL)
+    }
+}
+
+fn handle_status_cli(
+    config_override: Option<&std::path::Path>,
+    target: Option<&str>,
+    run: Option<u32>,
+    all: bool,
+    compact: bool,
+    json: bool,
+) -> Result<(), String> {
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let logs_root = std::path::Path::new(&cfg.logs_dir);
+
+    if all || target.map(|s| s.trim().is_empty()).unwrap_or(true) {
+        let states = orchestrate::collect_job_states(logs_root);
+        if json {
+            let out = serde_json::json!({ "jobs": states });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        } else {
+            orchestrate::print_status_list(&states);
+        }
+        return Ok(());
+    }
+
+    let state = orchestrate::resolve_job_state(logs_root, target.unwrap_or(""), run)?;
+    if compact {
+        let handoff = orchestrate::read_compact_handoff(&state)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&handoff).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+        );
+    } else {
+        orchestrate::print_status_detail(&state);
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_err_mode = matches!(
         &cli.command,
         Some(Commands::Run { json: true, .. })
             | Some(Commands::Resume { json: true, .. })
+            | Some(Commands::Init { json: true, .. })
+            | Some(Commands::Validate { json: true, .. })
+            | Some(Commands::Status { json: true, .. })
             | Some(Commands::Jobs { json: true })
             | Some(Commands::Agents { json: true })
     );
 
     match cli.command {
+        Some(Commands::Init {
+            name,
+            project,
+            tasks,
+            spec,
+            out_dir,
+            agent,
+            branch,
+            handoff,
+            setup_cmd,
+            test_cmd,
+            timeout,
+            max_retries,
+            stop_on,
+            dependency_mode,
+            no_continue_session,
+            force,
+            json,
+        }) => match handle_init_cli(
+            cli.config.as_deref(),
+            name,
+            project,
+            tasks,
+            spec,
+            out_dir,
+            agent,
+            branch,
+            handoff,
+            setup_cmd,
+            test_cmd,
+            timeout,
+            max_retries,
+            stop_on,
+            dependency_mode,
+            no_continue_session,
+            force,
+            json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => emit_json_or_stderr(&err, json),
+        },
+        Some(Commands::Validate {
+            job_pos,
+            job,
+            spec,
+            agent,
+            branch,
+            handoff,
+            json,
+        }) => {
+            let effective_job = job.or(job_pos);
+            handle_validate_cli(
+                cli.config.as_deref(),
+                effective_job.as_deref(),
+                spec.as_deref(),
+                agent.as_deref(),
+                branch.as_deref(),
+                handoff.as_deref(),
+                json,
+            )
+        }
+        Some(Commands::Status {
+            target,
+            run,
+            all,
+            compact,
+            json,
+        }) => match handle_status_cli(
+            cli.config.as_deref(),
+            target.as_deref(),
+            run,
+            all,
+            compact,
+            json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => emit_json_or_stderr(&err, json),
+        },
+        Some(Commands::Mcp) => match mcp::run_mcp_server(cli.config.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("MCP ERROR: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Run {
             job_pos,
             agent,
             job,
+            spec,
             branch,
             handoff,
             max_retries,
@@ -363,6 +776,14 @@ fn main() -> ExitCode {
             no_model_start,
             shutdown,
             no_shutdown,
+            detach,
+            on_complete,
+            sentinel,
+            webhook,
+            notify,
+            no_notify,
+            worker_run_dir,
+            worker_run_number,
             non_interactive,
             json,
         }) => {
@@ -373,13 +794,42 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
-            let effective_job = job.or(job_pos);
+            let materialized_job = if let Some(ref sa) = spec {
+                let cfg = match config::resolve_config_path(cli.config.as_deref())
+                    .and_then(|p| config::load_config(&p))
+                {
+                    Ok(c) => c,
+                    Err(e) => return emit_json_or_stderr(&e, json),
+                };
+                let parsed_spec = match orchestrate::read_spec_input(sa) {
+                    Ok(s) => s,
+                    Err(e) => return emit_json_or_stderr(&e, json),
+                };
+                match orchestrate::materialize_spec(&cfg, &parsed_spec, None, None, false, true) {
+                    Ok(init) => Some(init.job_dir),
+                    Err(e) => return emit_json_or_stderr(&e, json),
+                }
+            } else {
+                None
+            };
+            let effective_job = materialized_job.or(job).or(job_pos);
             let shutdown_override = if shutdown {
                 Some(true)
             } else if no_shutdown {
                 Some(false)
             } else {
                 None
+            };
+            let notify_override = if notify {
+                Some(true)
+            } else if no_notify {
+                Some(false)
+            } else {
+                None
+            };
+            let preallocated_run = match (worker_run_number, worker_run_dir.clone()) {
+                (Some(n), Some(d)) => Some((n, d)),
+                _ => None,
             };
             let opts = runner::RunOptions {
                 config_override: cli.config.as_deref(),
@@ -392,10 +842,33 @@ fn main() -> ExitCode {
                 no_continue_session,
                 no_model_start,
                 shutdown_override,
-                non_interactive,
+                non_interactive: non_interactive || detach,
                 json_output: json,
+                on_complete_override: on_complete.as_deref(),
+                sentinel_override: sentinel.as_deref(),
+                webhook_override: webhook.as_deref(),
+                notify_override,
+                preallocated_run,
             };
-            emit_run_result(runner::run_job(&opts), json)
+            if detach {
+                return emit_state_result(runner::detach_run(&opts), json);
+            }
+            let res = runner::run_job(&opts);
+            if let Err(ref err) = res {
+                if let (Some(n), Some(d)) = (worker_run_number, worker_run_dir.as_deref()) {
+                    runner::record_worker_error(
+                        cli.config.as_deref(),
+                        d,
+                        n,
+                        on_complete.as_deref(),
+                        sentinel.as_deref(),
+                        webhook.as_deref(),
+                        notify_override,
+                        err,
+                    );
+                }
+            }
+            emit_run_result(res, json)
         }
         Some(Commands::Resume {
             target,
@@ -408,6 +881,14 @@ fn main() -> ExitCode {
             no_model_start,
             shutdown,
             no_shutdown,
+            detach,
+            on_complete,
+            sentinel,
+            webhook,
+            notify,
+            no_notify,
+            worker_run_dir,
+            worker_run_number,
             non_interactive,
             json,
         }) => {
@@ -425,6 +906,17 @@ fn main() -> ExitCode {
             } else {
                 None
             };
+            let notify_override = if notify {
+                Some(true)
+            } else if no_notify {
+                Some(false)
+            } else {
+                None
+            };
+            let preallocated_run = match (worker_run_number, worker_run_dir.clone()) {
+                (Some(n), Some(d)) => Some((n, d)),
+                _ => None,
+            };
             let opts = runner::ResumeOptions {
                 config_override: cli.config.as_deref(),
                 target: target.as_deref(),
@@ -436,10 +928,33 @@ fn main() -> ExitCode {
                 no_continue_session,
                 no_model_start,
                 shutdown_override,
-                non_interactive,
+                non_interactive: non_interactive || detach,
                 json_output: json,
+                on_complete_override: on_complete.as_deref(),
+                sentinel_override: sentinel.as_deref(),
+                webhook_override: webhook.as_deref(),
+                notify_override,
+                preallocated_run,
             };
-            emit_run_result(runner::resume_job(&opts), json)
+            if detach {
+                return emit_state_result(runner::detach_resume(&opts), json);
+            }
+            let res = runner::resume_job(&opts);
+            if let Err(ref err) = res {
+                if let (Some(n), Some(d)) = (worker_run_number, worker_run_dir.as_deref()) {
+                    runner::record_worker_error(
+                        cli.config.as_deref(),
+                        d,
+                        n,
+                        on_complete.as_deref(),
+                        sentinel.as_deref(),
+                        webhook.as_deref(),
+                        notify_override,
+                        err,
+                    );
+                }
+            }
+            emit_run_result(res, json)
         }
         other => {
             let result = match other {
@@ -458,7 +973,12 @@ fn main() -> ExitCode {
                 Some(Commands::Config { action }) => {
                     handle_config_cli(cli.config.as_deref(), action)
                 }
-                Some(Commands::Run { .. }) | Some(Commands::Resume { .. }) => unreachable!(),
+                Some(Commands::Init { .. })
+                | Some(Commands::Validate { .. })
+                | Some(Commands::Status { .. })
+                | Some(Commands::Mcp)
+                | Some(Commands::Run { .. })
+                | Some(Commands::Resume { .. }) => unreachable!(),
                 None => shell::run_shell(cli.config.as_deref()),
             };
 

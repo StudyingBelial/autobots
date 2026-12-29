@@ -21,6 +21,10 @@ pub fn exit_code_for_status(status: &str) -> u8 {
     }
 }
 
+pub fn make_job_id(job_name: &str, run_number: u32) -> String {
+    format!("{job_name}__run-{run_number}")
+}
+
 // --- schema ---
 
 fn default_one() -> u32 {
@@ -78,6 +82,8 @@ pub struct TaskSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
+    #[serde(default)]
+    pub job_id: String,
     pub job_name: String,
     #[serde(default)]
     pub job_dir: String,
@@ -114,6 +120,8 @@ pub struct RunSummary {
     pub root_sandbox_dir: String,
     pub log_dir: String,
     pub handoff_path: String,
+    #[serde(default)]
+    pub compact_handoff_path: String,
     pub tasks: Vec<TaskSummary>,
 }
 
@@ -254,6 +262,7 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         compute_overall_status(setup_failed, task_failures, test_failures, merge_failures, &security);
     let exit_code = exit_code_for_status(&overall_status);
     Some(RunSummary {
+        job_id: make_job_id(&job_name, run_number),
         job_name,
         job_dir: String::new(),
         run_number,
@@ -278,6 +287,7 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         root_sandbox_dir,
         log_dir: strip_win_prefix(run_dir).to_string_lossy().to_string(),
         handoff_path: strip_win_prefix(&md_path).to_string_lossy().to_string(),
+        compact_handoff_path: String::new(),
         tasks,
     })
 }
@@ -479,6 +489,8 @@ mod tests {
         assert_eq!(parsed.root_sandbox_dir, "");
         assert_eq!(parsed.total_retries, 0);
         assert_eq!(parsed.resumed_from_run, None);
+        assert_eq!(parsed.job_id, "");
+        assert_eq!(parsed.compact_handoff_path, "");
         assert!(!parsed.tasks[0].merge_failed);
         assert!(!parsed.tasks[0].skipped);
         assert_eq!(parsed.tasks[0].attempts, 1);

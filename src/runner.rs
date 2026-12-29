@@ -9,6 +9,7 @@ use crate::git;
 use crate::handoff::{self, fmt_exit_pub, HandoffReport, StageRecord, TaskRecord};
 use crate::history::{self, AttemptSummary, RunSummary, TaskSummary};
 use crate::job;
+use crate::orchestrate::{self, CallbackConfig, JobState};
 use crate::sandbox::{self, RunResult};
 use chrono::Local;
 use std::collections::{BTreeMap, HashSet};
@@ -35,6 +36,11 @@ pub struct RunOptions<'a> {
     pub shutdown_override: Option<bool>,
     pub non_interactive: bool,
     pub json_output: bool,
+    pub on_complete_override: Option<&'a str>,
+    pub sentinel_override: Option<&'a str>,
+    pub webhook_override: Option<&'a str>,
+    pub notify_override: Option<bool>,
+    pub preallocated_run: Option<(u32, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,6 +57,11 @@ pub struct ResumeOptions<'a> {
     pub shutdown_override: Option<bool>,
     pub non_interactive: bool,
     pub json_output: bool,
+    pub on_complete_override: Option<&'a str>,
+    pub sentinel_override: Option<&'a str>,
+    pub webhook_override: Option<&'a str>,
+    pub notify_override: Option<bool>,
+    pub preallocated_run: Option<(u32, PathBuf)>,
 }
 
 // --- retry feedback helpers ---
@@ -712,6 +723,38 @@ pub fn check_model_health(cfg: &Config) -> Result<(), String> {
     Err("Model server is not reachable.".to_string())
 }
 
+pub fn check_model_health_json(cfg: &Config) -> serde_json::Value {
+    let model = if cfg.model_name.trim().is_empty() {
+        "(unset)"
+    } else {
+        cfg.model_name.trim()
+    };
+    let health_url = cfg.model_health_url.trim();
+    if !health_url.is_empty() {
+        let (ok, code, ms) = probe_endpoint(health_url);
+        if ok {
+            return serde_json::json!({
+                "ok": true,
+                "model": model,
+                "base_url": cfg.model_base_url,
+                "checked_url": health_url,
+                "http_code": code,
+                "latency_ms": ms,
+            });
+        }
+    }
+    let models_url = format!("{}/models", cfg.model_base_url.trim_end_matches('/'));
+    let (ok, code, ms) = probe_endpoint(&models_url);
+    serde_json::json!({
+        "ok": ok,
+        "model": model,
+        "base_url": cfg.model_base_url,
+        "checked_url": models_url,
+        "http_code": code,
+        "latency_ms": ms,
+    })
+}
+
 fn schedule_shutdown(delay_secs: u64, quiet: bool) {
     let status = Command::new("shutdown")
         .args(["/s", "/t", &delay_secs.to_string()])
@@ -828,6 +871,296 @@ fn allocate_run_dir(logs_root: &Path, job_name: &str) -> Result<(u32, PathBuf), 
 
 // --- orchestration ---
 
+pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
+    let cfg_path = resolve_config_path(opts.config_override)?;
+    let cfg = load_config(&cfg_path)?;
+
+    let job_input = opts
+        .job_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required job name, path, or --spec for detached run.".to_string())?;
+    let job_dir = job::resolve_job_dir(job_input, Path::new(&cfg.jobs_dir))?;
+    let loaded = job::load_job(&job_dir)?;
+
+    let report = orchestrate::validate_job(
+        &cfg,
+        Some(&job_dir.to_string_lossy()),
+        None,
+        opts.agent_override,
+        opts.branch_override,
+        opts.handoff_override,
+    );
+    if !report.valid {
+        return Err(format!(
+            "Job validation failed before detach: {}",
+            report.errors.join("; ")
+        ));
+    }
+
+    let has_default_agent = opts
+        .agent_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| loaded.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .is_some();
+    if !has_default_agent && !loaded.tasks.iter().all(|t| t.agent.is_some()) {
+        return Err(
+            "Missing required --agent (or per-task agent) for detached non-interactive run."
+                .to_string(),
+        );
+    }
+
+    let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
+    let mut state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    state.pid = None;
+    orchestrate::write_job_state(&run_log_dir, &state)?;
+
+    let mut args = Vec::new();
+    if let Some(cp) = opts.config_override {
+        args.push("--config".to_string());
+        args.push(cp.to_string_lossy().to_string());
+    }
+    args.push("run".to_string());
+    args.push("--job".to_string());
+    args.push(git::strip_win_prefix(&loaded.job_dir).to_string_lossy().to_string());
+    args.push("--non-interactive".to_string());
+    args.push("--worker-run-dir".to_string());
+    args.push(git::strip_win_prefix(&run_log_dir).to_string_lossy().to_string());
+    args.push("--worker-run-number".to_string());
+    args.push(run_number.to_string());
+
+    if let Some(v) = opts.agent_override {
+        args.push("--agent".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.branch_override {
+        args.push("--branch".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.handoff_override {
+        args.push("--handoff".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.max_retries_override {
+        args.push("--max-retries".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.stop_on_override {
+        args.push("--stop-on".to_string());
+        args.push(if v.is_empty() { "none".to_string() } else { v.join(",") });
+    }
+    if opts.no_continue_session {
+        args.push("--no-continue-session".to_string());
+    }
+    if opts.no_model_start {
+        args.push("--no-model-start".to_string());
+    }
+    match opts.shutdown_override {
+        Some(true) => args.push("--shutdown".to_string()),
+        Some(false) => args.push("--no-shutdown".to_string()),
+        None => {}
+    }
+    if let Some(v) = opts.on_complete_override {
+        args.push("--on-complete".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.sentinel_override {
+        args.push("--sentinel".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.webhook_override {
+        args.push("--webhook".to_string());
+        args.push(v.to_string());
+    }
+    match opts.notify_override {
+        Some(true) => args.push("--notify".to_string()),
+        Some(false) => args.push("--no-notify".to_string()),
+        None => {}
+    }
+
+    match orchestrate::spawn_detached_worker(&args, &run_log_dir) {
+        Ok(pid) => {
+            state.pid = Some(pid);
+            state.touch();
+            orchestrate::write_job_state(&run_log_dir, &state)?;
+            Ok(state)
+        }
+        Err(e) => {
+            state.state = "error".to_string();
+            state.error = Some(e.clone());
+            state.exit_code = Some(history::EXIT_ERROR);
+            state.touch();
+            let _ = orchestrate::write_job_state(&run_log_dir, &state);
+            Err(e)
+        }
+    }
+}
+
+pub fn detach_resume(opts: &ResumeOptions<'_>) -> Result<JobState, String> {
+    let cfg_path = resolve_config_path(opts.config_override)?;
+    let cfg = load_config(&cfg_path)?;
+    let (prev_summary, prev_log_dir) = select_previous_run(
+        &cfg,
+        opts.target,
+        opts.run_number,
+        opts.log_dir_override,
+        true,
+    )?;
+
+    let job_input = if !prev_summary.job_dir.trim().is_empty() && Path::new(&prev_summary.job_dir).is_dir() {
+        prev_summary.job_dir.clone()
+    } else {
+        prev_summary.job_name.clone()
+    };
+    let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
+    let loaded = job::load_job(&job_dir)?;
+
+    let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
+    let mut state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    state.pid = None;
+    orchestrate::write_job_state(&run_log_dir, &state)?;
+
+    let mut args = Vec::new();
+    if let Some(cp) = opts.config_override {
+        args.push("--config".to_string());
+        args.push(cp.to_string_lossy().to_string());
+    }
+    args.push("resume".to_string());
+    if let Some(ref pld) = prev_log_dir {
+        args.push("--log-dir".to_string());
+        args.push(git::strip_win_prefix(pld).to_string_lossy().to_string());
+    } else {
+        args.push(prev_summary.job_name.clone());
+        args.push("--run".to_string());
+        args.push(prev_summary.run_number.to_string());
+    }
+    args.push("--non-interactive".to_string());
+    args.push("--worker-run-dir".to_string());
+    args.push(git::strip_win_prefix(&run_log_dir).to_string_lossy().to_string());
+    args.push("--worker-run-number".to_string());
+    args.push(run_number.to_string());
+
+    if let Some(v) = opts.agent_override {
+        args.push("--agent".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.max_retries_override {
+        args.push("--max-retries".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.stop_on_override {
+        args.push("--stop-on".to_string());
+        args.push(if v.is_empty() { "none".to_string() } else { v.join(",") });
+    }
+    if opts.no_continue_session {
+        args.push("--no-continue-session".to_string());
+    }
+    if opts.no_model_start {
+        args.push("--no-model-start".to_string());
+    }
+    match opts.shutdown_override {
+        Some(true) => args.push("--shutdown".to_string()),
+        Some(false) => args.push("--no-shutdown".to_string()),
+        None => {}
+    }
+    if let Some(v) = opts.on_complete_override {
+        args.push("--on-complete".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.sentinel_override {
+        args.push("--sentinel".to_string());
+        args.push(v.to_string());
+    }
+    if let Some(v) = opts.webhook_override {
+        args.push("--webhook".to_string());
+        args.push(v.to_string());
+    }
+    match opts.notify_override {
+        Some(true) => args.push("--notify".to_string()),
+        Some(false) => args.push("--no-notify".to_string()),
+        None => {}
+    }
+
+    match orchestrate::spawn_detached_worker(&args, &run_log_dir) {
+        Ok(pid) => {
+            state.pid = Some(pid);
+            state.touch();
+            orchestrate::write_job_state(&run_log_dir, &state)?;
+            Ok(state)
+        }
+        Err(e) => {
+            state.state = "error".to_string();
+            state.error = Some(e.clone());
+            state.exit_code = Some(history::EXIT_ERROR);
+            state.touch();
+            let _ = orchestrate::write_job_state(&run_log_dir, &state);
+            Err(e)
+        }
+    }
+}
+
+pub fn record_worker_error(
+    config_override: Option<&Path>,
+    run_log_dir: &Path,
+    run_number: u32,
+    on_complete_override: Option<&str>,
+    sentinel_override: Option<&str>,
+    webhook_override: Option<&str>,
+    notify_override: Option<bool>,
+    err: &str,
+) {
+    let mut state = orchestrate::read_job_state(run_log_dir)
+        .unwrap_or_else(|| JobState::new("unknown", run_log_dir, run_number, run_log_dir, 0));
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    state.state = "error".to_string();
+    state.overall_status = Some("ERROR".to_string());
+    state.exit_code = Some(history::EXIT_ERROR);
+    state.error = Some(err.to_string());
+    state.finished_at = Some(now);
+    state.stale = false;
+    state.touch();
+
+    if let Ok(cfg_path) = resolve_config_path(config_override) {
+        if let Ok(cfg) = load_config(&cfg_path) {
+            let cb = CallbackConfig::from_sources(
+                &cfg,
+                on_complete_override,
+                sentinel_override,
+                webhook_override,
+                notify_override,
+            );
+            if cb.has_any() {
+                let payload = serde_json::json!({
+                    "schema_version": "1",
+                    "job_id": state.job_id,
+                    "job_name": state.job_name,
+                    "run_number": state.run_number,
+                    "overall_status": "ERROR",
+                    "exit_code": history::EXIT_ERROR,
+                    "error": err,
+                    "log_dir": state.log_dir,
+                });
+                state.callback_results = orchestrate::execute_callbacks(
+                    &cb,
+                    &payload,
+                    &state.job_id,
+                    &state.job_name,
+                    state.run_number,
+                    "ERROR",
+                    history::EXIT_ERROR,
+                    state.handoff_path.as_deref().unwrap_or(""),
+                    state.compact_handoff_path.as_deref().unwrap_or(""),
+                    "",
+                    &state.log_dir,
+                );
+            }
+        }
+    }
+
+    let _ = orchestrate::write_job_state(run_log_dir, &state);
+}
+
 pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
     let quiet = opts.json_output;
     let non_interactive = opts.non_interactive || opts.json_output;
@@ -903,9 +1236,23 @@ pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
 
     let model_status = ensure_model_ready(&cfg, opts.no_model_start, quiet)?;
     let dep_mode = loaded.dependency_mode.unwrap_or(cfg.dependency_mode);
-    let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
+    let (run_number, run_log_dir) = match opts.preallocated_run {
+        Some((rn, ref dir)) => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create log dir {}: {e}", dir.display()))?;
+            (rn, dir.clone())
+        }
+        None => allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?,
+    };
     let (worktrees_root, effective_root_sandbox) =
         effective_worktrees_root(&cfg, &loaded.name, run_number, &run_log_dir);
+    let callbacks = CallbackConfig::from_sources(
+        &cfg,
+        opts.on_complete_override,
+        opts.sentinel_override,
+        opts.webhook_override,
+        opts.notify_override,
+    );
 
     let job_branch = git::create_job_branch(
         &tc.git,
@@ -934,6 +1281,7 @@ pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
         stop_on_override: opts.stop_on_override,
         continue_session: loaded.continue_session.unwrap_or(true) && !opts.no_continue_session,
         resume_from: None,
+        callbacks,
         shutdown_after,
         quiet,
     };
@@ -1026,9 +1374,23 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
 
     let model_status = ensure_model_ready(&cfg, opts.no_model_start, quiet)?;
     let dep_mode = loaded.dependency_mode.unwrap_or(cfg.dependency_mode);
-    let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
+    let (run_number, run_log_dir) = match opts.preallocated_run {
+        Some((rn, ref dir)) => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create log dir {}: {e}", dir.display()))?;
+            (rn, dir.clone())
+        }
+        None => allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?,
+    };
     let (worktrees_root, effective_root_sandbox) =
         effective_worktrees_root(&cfg, &loaded.name, run_number, &run_log_dir);
+    let callbacks = CallbackConfig::from_sources(
+        &cfg,
+        opts.on_complete_override,
+        opts.sentinel_override,
+        opts.webhook_override,
+        opts.notify_override,
+    );
 
     let job_branch = if !prev_summary.job_branch.trim().is_empty()
         && git::branch_exists(&tc.git, &loaded.project_dir, prev_summary.job_branch.trim())
@@ -1067,6 +1429,7 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
             prev_summary,
             prev_log_dir,
         }),
+        callbacks,
         shutdown_after,
         quiet,
     };
@@ -1097,6 +1460,7 @@ struct ExecutionContext<'a> {
     stop_on_override: Option<&'a [String]>,
     continue_session: bool,
     resume_from: Option<ResumeContext>,
+    callbacks: CallbackConfig,
     shutdown_after: bool,
     quiet: bool,
 }
@@ -1144,9 +1508,19 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     let default_task_timeout =
         Duration::from_secs(loaded.task_timeout_secs.unwrap_or(cfg.task_timeout_secs));
 
+    let mut job_state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    job_state.state = "running".to_string();
+    job_state.pid = Some(std::process::id());
+    let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+
     let mut setup_stage = None;
     let mut setup_failed = false;
     if let Some(ref cmd_str) = loaded.setup_cmd {
+        job_state.current_task = Some("setup".to_string());
+        job_state.current_attempt = Some(1);
+        job_state.touch();
+        let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+
         log_line!(quiet, "\n--- SETUP: {cmd_str} ---");
         let s_dir = run_log_dir.join("stages").join("setup");
         let res = sandbox::run_powershell_cmd(
@@ -1260,6 +1634,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             process_label: Some(pt.process.clone()),
                             diff_stat: String::new(),
                         });
+                        job_state.tasks_completed = task_records.len();
+                        job_state.touch();
+                        let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
                         continue;
                     } else {
                         log_line!(
@@ -1319,6 +1696,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             process_label: None,
                             diff_stat: String::new(),
                         });
+                        job_state.tasks_completed = task_records.len();
+                        job_state.touch();
+                        let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
                         continue;
                     }
                 }
@@ -1379,6 +1759,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
             for attempt in 1..=max_attempts {
                 attempts_done = attempt;
+                job_state.current_task = Some(task.name.clone());
+                job_state.current_attempt = Some(attempt);
+                job_state.touch();
+                let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+
                 let (fb_path_opt, use_continue) = match pending_feedback.take() {
                     Some((p, allow_continue)) => (Some(p), allow_continue),
                     None => (None, false),
@@ -1573,6 +1958,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 process_label: None,
                 diff_stat: last_diff_stat,
             });
+            job_state.tasks_completed = task_records.len();
+            job_state.touch();
+            let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
         }
     }
 
@@ -1608,9 +1996,58 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     let (handoff_path, handoff_copy, summary) =
         handoff::write_handoff(&ctx.handoff_dir, &run_log_dir, &report)?;
 
+    job_state.state = "finished".to_string();
+    job_state.current_task = None;
+    job_state.current_attempt = None;
+    job_state.tasks_completed = summary.tasks.len();
+    job_state.overall_status = Some(summary.overall_status.clone());
+    job_state.exit_code = Some(summary.exit_code);
+    job_state.handoff_path = Some(summary.handoff_path.clone());
+    job_state.compact_handoff_path = Some(summary.compact_handoff_path.clone());
+    job_state.finished_at = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    job_state.stale = false;
+    job_state.touch();
+
+    if ctx.callbacks.has_any() {
+        let payload = fs::read_to_string(&summary.compact_handoff_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .unwrap_or_else(|| serde_json::to_value(&summary).unwrap_or_default());
+        let summary_path_str = git::strip_win_prefix(&run_log_dir.join("summary.json"))
+            .to_string_lossy()
+            .to_string();
+        job_state.callback_results = orchestrate::execute_callbacks(
+            &ctx.callbacks,
+            &payload,
+            &summary.job_id,
+            &summary.job_name,
+            summary.run_number,
+            &summary.overall_status,
+            summary.exit_code,
+            &summary.handoff_path,
+            &summary.compact_handoff_path,
+            &summary_path_str,
+            &summary.log_dir,
+        );
+        for cb in &job_state.callback_results {
+            if !cb.ok {
+                log_line!(
+                    quiet,
+                    "WARNING: Callback {} ({}) failed: {}",
+                    cb.kind,
+                    cb.target,
+                    cb.detail
+                );
+            }
+        }
+    }
+    let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+
     log_line!(quiet, "\n=== JOB FINISHED ===");
+    log_line!(quiet, "Job ID:       {}", summary.job_id);
     log_line!(quiet, "Status:       {} (exit {})", summary.overall_status, summary.exit_code);
     log_line!(quiet, "Handoff:      {}", git::strip_win_prefix(&handoff_path).display());
+    log_line!(quiet, "Compact:      {}", summary.compact_handoff_path);
     log_line!(quiet, "Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
 
     if ctx.shutdown_after {
