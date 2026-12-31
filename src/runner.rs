@@ -140,6 +140,7 @@ fn classify_failure_kinds(
     }
 
     match task_audit.worker_status.as_str() {
+        "PASS" => {}
         "FAIL" => {
             kinds.push("worker_fail");
             reasons.push("worker reported STATUS: FAIL".to_string());
@@ -148,10 +149,25 @@ fn classify_failure_kinds(
             kinds.push("blocked");
             reasons.push("worker reported STATUS: BLOCKED".to_string());
         }
-        _ => {}
+        other => {
+            kinds.push("worker_unknown");
+            reasons.push(format!("worker did not report STATUS: PASS (got {other})"));
+        }
     }
 
     FailureAnalysis { kinds, reasons }
+}
+
+fn should_skip_test_cmd(task_audit: &TaskAudit) -> bool {
+    !task_audit.secure
+}
+
+fn never_retry_reason(kinds: &[&'static str]) -> Option<&'static str> {
+    if kinds.contains(&"unsecure") {
+        Some("UNSECURE results are never retried")
+    } else {
+        None
+    }
 }
 
 fn matching_stop_condition<'a>(kinds: &[&'static str], stop_on: &'a [String]) -> Option<&'a str> {
@@ -1881,11 +1897,18 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     &task_log_dir,
                     Some(&task_temp_dir),
                 );
-                let diff_stat = git::diff_stat(&tc.git, &wt_dir);
-
-                let test_result = if let Some(ref test_cmd) = task.test_cmd {
+                let (test_result, task_audit) = if should_skip_test_cmd(&task_audit) {
+                    if task.test_cmd.is_some() {
+                        log_line!(
+                            quiet,
+                            "Skipping test_cmd for '{}' because audit flagged UNSECURE.",
+                            task.name
+                        );
+                    }
+                    (None, task_audit)
+                } else if let Some(ref test_cmd) = task.test_cmd {
                     log_line!(quiet, "Running test_cmd for '{}'...", task.name);
-                    Some(sandbox::run_powershell_cmd(
+                    let tr = sandbox::run_powershell_cmd(
                         test_cmd,
                         &wt_dir,
                         task_timeout,
@@ -1894,10 +1917,23 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         !quiet,
                         Some(&task_temp_dir),
                         &extra_secrets,
-                    )?)
+                    )?;
+                    let after_test = git::snapshot_worktree(&tc.git, &wt_dir)?;
+                    let re_audit = audit::audit_task(
+                        &initial_before,
+                        &after_test,
+                        &task.write_bounds,
+                        &events_path,
+                        &wt_dir,
+                        &loaded.project_dir,
+                        &task_log_dir,
+                        Some(&task_temp_dir),
+                    );
+                    (Some(tr), re_audit)
                 } else {
-                    None
+                    (None, task_audit)
                 };
+                let diff_stat = git::diff_stat(&tc.git, &wt_dir);
 
                 let analysis = classify_failure_kinds(&run_result, test_result.as_ref(), &task_audit);
                 let eligible = analysis.kinds.is_empty();
@@ -1942,6 +1978,15 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 }
 
                 if attempt < max_attempts {
+                    if let Some(reason) = never_retry_reason(&analysis.kinds) {
+                        stopped_reason = Some(reason.to_string());
+                        log_line!(
+                            quiet,
+                            "Stopping retries for '{}': {reason}.",
+                            task.name
+                        );
+                        break;
+                    }
                     if let Some(cond) = matching_stop_condition(&analysis.kinds, &stop_on) {
                         stopped_reason = Some(format!("stop condition '{cond}' triggered"));
                         log_line!(
@@ -2269,5 +2314,30 @@ mod tests {
         assert_eq!(resolve_stop_on(None, Some(&task_def), Some(&job_def), &cfg_def), task_def);
         assert_eq!(resolve_stop_on(None, None, Some(&job_def), &cfg_def), job_def);
         assert_eq!(resolve_stop_on(None, None, None, &cfg_def), cfg_def);
+    }
+
+    #[test]
+    fn missing_status_is_not_a_pass() {
+        let audit = empty_audit("UNKNOWN");
+        let analysis = classify_failure_kinds(&ok_result(), Some(&ok_result()), &audit);
+        assert!(analysis.kinds.contains(&"worker_unknown"));
+        assert!(!analysis.reasons.is_empty());
+    }
+
+    #[test]
+    fn unsecure_skips_test_cmd_and_never_retries() {
+        let mut audit = empty_audit("PASS");
+        assert!(!should_skip_test_cmd(&audit));
+        audit.secure = false;
+        audit.out_of_bounds_files = vec!["other.rs".to_string()];
+        assert!(should_skip_test_cmd(&audit));
+
+        let analysis = classify_failure_kinds(&ok_result(), None, &audit);
+        assert!(analysis.kinds.contains(&"unsecure"));
+        assert_eq!(
+            never_retry_reason(&analysis.kinds),
+            Some("UNSECURE results are never retried")
+        );
+        assert_eq!(never_retry_reason(&["worker_fail"]), None);
     }
 }

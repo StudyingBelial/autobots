@@ -150,10 +150,7 @@ impl TaskSummary {
         if !self.security.eq_ignore_ascii_case("SECURE") {
             return false;
         }
-        if matches!(
-            self.worker_status.to_ascii_uppercase().as_str(),
-            "FAIL" | "BLOCKED"
-        ) {
+        if !self.worker_status.eq_ignore_ascii_case("PASS") {
             return false;
         }
         let test_trimmed = self.test_result.trim();

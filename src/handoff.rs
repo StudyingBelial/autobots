@@ -423,10 +423,7 @@ pub fn write_handoff(
             !t.skipped
                 && !t.reused
                 && (!t.run_result.success()
-                    || matches!(
-                        t.audit.worker_status.to_ascii_uppercase().as_str(),
-                        "FAIL" | "BLOCKED"
-                    ))
+                    || !t.audit.worker_status.eq_ignore_ascii_case("PASS"))
         })
         .count();
     let test_failures = report
