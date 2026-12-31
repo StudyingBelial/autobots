@@ -1,6 +1,6 @@
 use crate::git;
 use crate::sandbox::RunResult;
-use crate::task_card::{AcceptSpec, SuppliedTest};
+use crate::task_card::{AcceptSpec, AllowSpec, SuppliedTest};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -628,6 +628,424 @@ pub fn evaluate_post_worker(
     }
 }
 
+// --- architecture checks (step 2.3) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchStatus {
+    Pass,
+    Allowed,
+    Flagged(Vec<String>),
+    Unverified(String),
+}
+
+impl ArchStatus {
+    pub fn is_flagged(&self) -> bool {
+        matches!(self, Self::Flagged(_))
+    }
+
+    pub fn is_unverified(&self) -> bool {
+        matches!(self, Self::Unverified(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchReport {
+    pub new_dependencies: ArchStatus,
+    pub new_files_or_modules: ArchStatus,
+    pub public_api_or_schema: ArchStatus,
+    pub module_links: ArchStatus,
+    pub requires_frontier_review: bool,
+}
+
+impl ArchReport {
+    pub fn has_flags(&self) -> bool {
+        self.new_dependencies.is_flagged()
+            || self.new_files_or_modules.is_flagged()
+            || self.public_api_or_schema.is_flagged()
+            || self.module_links.is_flagged()
+    }
+
+    pub fn flag_reasons(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (label, status) in [
+            ("new dependency", &self.new_dependencies),
+            ("new file/module", &self.new_files_or_modules),
+            ("public API/schema change", &self.public_api_or_schema),
+            ("new module link", &self.module_links),
+        ] {
+            if let ArchStatus::Flagged(items) = status {
+                out.push(format!("{label}: {}", items.join(", ")));
+            }
+        }
+        out
+    }
+
+    pub fn unverified_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.new_dependencies.is_unverified() {
+            out.push("new_dependencies");
+        }
+        if self.new_files_or_modules.is_unverified() {
+            out.push("new_files_or_modules");
+        }
+        if self.public_api_or_schema.is_unverified() {
+            out.push("public_api_or_schema");
+        }
+        if self.module_links.is_unverified() {
+            out.push("module_links");
+        }
+        out
+    }
+
+    pub fn public_api_note(&self) -> &'static str {
+        match self.public_api_or_schema {
+            ArchStatus::Pass => "no public API change",
+            ArchStatus::Allowed => "public API change allowed",
+            ArchStatus::Flagged(_) => "public API changed",
+            ArchStatus::Unverified(_) => "public API unverified",
+        }
+    }
+}
+
+fn is_dep_manifest_file(path: &str) -> bool {
+    let lower = norm_rel(path);
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        name,
+        "cargo.toml" | "package.json" | "pyproject.toml" | "requirements.txt" | "go.mod"
+    ) || (name.starts_with("requirements-") && name.ends_with(".txt"))
+}
+
+fn is_schema_file(path: &str) -> bool {
+    let lower = norm_rel(path);
+    lower.ends_with(".sql")
+        || lower.ends_with(".prisma")
+        || lower.ends_with(".graphql")
+        || lower.ends_with(".gql")
+        || lower.ends_with(".proto")
+}
+
+fn is_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("--")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+}
+
+fn is_rust_mod_decl(trimmed: &str) -> bool {
+    let rest = if let Some(r) = trimmed.strip_prefix("pub(crate) mod ") {
+        Some(r)
+    } else if let Some(r) = trimmed.strip_prefix("pub mod ") {
+        Some(r)
+    } else {
+        trimmed.strip_prefix("mod ")
+    };
+    let Some(r) = rest else {
+        return false;
+    };
+    let name = r.split(|c: char| matches!(c, ';' | ' ' | '{')).next().unwrap_or("");
+    !name.is_empty() && name != "tests" && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_public_api_line(file_path: &str, raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || is_comment_line(trimmed) {
+        return false;
+    }
+    if is_schema_file(file_path) {
+        return true;
+    }
+    let lower_path = norm_rel(file_path);
+    if lower_path.ends_with(".rs") {
+        for prefix in [
+            "pub fn ",
+            "pub async fn ",
+            "pub unsafe fn ",
+            "pub const fn ",
+            "pub struct ",
+            "pub enum ",
+            "pub trait ",
+            "pub type ",
+            "pub const ",
+            "pub static ",
+            "pub mod ",
+            "pub use ",
+            "pub(crate) fn ",
+            "pub(crate) struct ",
+            "pub(crate) enum ",
+            "pub(crate) trait ",
+            "pub(crate) type ",
+        ] {
+            if trimmed.starts_with(prefix) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if lower_path.ends_with(".ts")
+        || lower_path.ends_with(".tsx")
+        || lower_path.ends_with(".js")
+        || lower_path.ends_with(".jsx")
+        || lower_path.ends_with(".mjs")
+    {
+        for prefix in [
+            "export function ",
+            "export async function ",
+            "export class ",
+            "export interface ",
+            "export type ",
+            "export enum ",
+            "export const ",
+            "export default ",
+        ] {
+            if trimmed.starts_with(prefix) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if lower_path.ends_with(".py") {
+        // Only top-level non-private defs/classes (no leading indentation).
+        if let Some(rest) = raw_line.strip_prefix("def ").or_else(|| raw_line.strip_prefix("class ")) {
+            return !rest.starts_with('_');
+        }
+        return false;
+    }
+    false
+}
+
+fn is_cross_module_link_line(file_path: &str, trimmed: &str) -> bool {
+    if trimmed.is_empty() || is_comment_line(trimmed) {
+        return false;
+    }
+    let lower_path = norm_rel(file_path);
+    if lower_path.ends_with(".rs") {
+        return trimmed.starts_with("use crate::")
+            || trimmed.starts_with("use super::")
+            || trimmed.starts_with("pub use crate::")
+            || trimmed.starts_with("pub(crate) use crate::");
+    }
+    if lower_path.ends_with(".ts")
+        || lower_path.ends_with(".tsx")
+        || lower_path.ends_with(".js")
+        || lower_path.ends_with(".jsx")
+        || lower_path.ends_with(".mjs")
+    {
+        return (trimmed.starts_with("import ") && trimmed.contains(" from "))
+            || trimmed.contains("require(");
+    }
+    if lower_path.ends_with(".py") {
+        return trimmed.starts_with("from .") || trimmed.starts_with("from ..");
+    }
+    false
+}
+
+fn is_new_dependency_line(file_path: &str, trimmed: &str, section: &str) -> bool {
+    if trimmed.is_empty() || is_comment_line(trimmed) {
+        return false;
+    }
+    let lower = norm_rel(file_path);
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    match name {
+        "cargo.toml" => {
+            matches!(
+                section,
+                "dependencies" | "dev-dependencies" | "build-dependencies"
+            ) && trimmed.contains('=')
+                && !trimmed.starts_with('[')
+        }
+        "package.json" => {
+            !matches!(trimmed, "{" | "}" | "},")
+                && trimmed.starts_with('"')
+                && trimmed.contains(':')
+                && !trimmed.starts_with("\"dependencies\"")
+                && !trimmed.starts_with("\"devDependencies\"")
+                && !trimmed.starts_with("\"peerDependencies\"")
+                && !trimmed.starts_with("\"optionalDependencies\"")
+                && (section == "dependencies"
+                    || section == "devDependencies"
+                    || section == "peerDependencies"
+                    || section == "optionalDependencies")
+        }
+        "pyproject.toml" => {
+            section.contains("dependencies") && trimmed.starts_with('"')
+        }
+        "go.mod" => trimmed.starts_with("require ") || (section == "require" && !trimmed.starts_with(')')),
+        n if n == "requirements.txt" || (n.starts_with("requirements-") && n.ends_with(".txt")) => {
+            !trimmed.starts_with('-')
+        }
+        _ => false,
+    }
+}
+
+pub fn check_architecture(
+    allow: &AllowSpec,
+    added_files: &[String],
+    diff_patch: &str,
+    codegraph_available: bool,
+) -> ArchReport {
+    let mut dep_hits = Vec::new();
+    let mut file_mod_hits: Vec<String> = added_files.iter().map(|f| norm_rel(f)).collect();
+    let mut api_hits = Vec::new();
+    let mut link_hits = Vec::new();
+
+    let mut current_file = String::new();
+    let mut current_section = String::new();
+    let mut in_hunk = false;
+
+    for line in diff_patch.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            in_hunk = false;
+            current_section.clear();
+            let p = rest.trim();
+            current_file = if p == "/dev/null" {
+                String::new()
+            } else {
+                p.strip_prefix("b/").unwrap_or(p).replace('\\', "/")
+            };
+            continue;
+        }
+        if line.starts_with("--- ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk || current_file.is_empty() {
+            continue;
+        }
+
+        let is_add = line.starts_with('+');
+        let is_del = line.starts_with('-');
+        let content = if is_add || is_del { &line[1..] } else { line };
+        let trimmed = content.trim();
+
+        // Track TOML/JSON/Go sections inside manifests.
+        if is_dep_manifest_file(&current_file) {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            } else if trimmed.starts_with("\"dependencies\"") {
+                current_section = "dependencies".to_string();
+            } else if trimmed.starts_with("\"devDependencies\"") {
+                current_section = "devDependencies".to_string();
+            } else if trimmed.starts_with("\"peerDependencies\"") {
+                current_section = "peerDependencies".to_string();
+            } else if trimmed.starts_with("\"optionalDependencies\"") {
+                current_section = "optionalDependencies".to_string();
+            } else if trimmed == "require (" {
+                current_section = "require".to_string();
+            } else if is_add && is_new_dependency_line(&current_file, trimmed, &current_section) {
+                dep_hits.push(format!("{current_file}: {trimmed}"));
+            }
+        }
+
+        if is_add && norm_rel(&current_file).ends_with(".rs") && is_rust_mod_decl(trimmed) {
+            file_mod_hits.push(format!("{current_file}: {trimmed}"));
+        }
+
+        if (is_add || is_del) && is_public_api_line(&current_file, content) {
+            let sign = if is_add { "+" } else { "-" };
+            api_hits.push(format!("{current_file}: {sign}{trimmed}"));
+        }
+
+        if is_add && is_cross_module_link_line(&current_file, trimmed) {
+            link_hits.push(format!("{current_file}: {trimmed}"));
+        }
+    }
+
+    let new_dependencies = if allow.new_dependency {
+        ArchStatus::Allowed
+    } else if dep_hits.is_empty() {
+        ArchStatus::Pass
+    } else {
+        ArchStatus::Flagged(dep_hits)
+    };
+
+    let new_files_or_modules = if allow.new_files {
+        ArchStatus::Allowed
+    } else if file_mod_hits.is_empty() {
+        ArchStatus::Pass
+    } else {
+        ArchStatus::Flagged(file_mod_hits)
+    };
+
+    let public_api_or_schema = if allow.public_api_change {
+        ArchStatus::Allowed
+    } else if api_hits.is_empty() {
+        ArchStatus::Pass
+    } else {
+        ArchStatus::Flagged(api_hits)
+    };
+
+    let module_links = if !link_hits.is_empty() {
+        ArchStatus::Flagged(link_hits)
+    } else if !codegraph_available {
+        ArchStatus::Unverified(
+            "codegraph unavailable; cross-module links unverified".to_string(),
+        )
+    } else {
+        ArchStatus::Pass
+    };
+
+    let requires_frontier_review = new_dependencies.is_flagged()
+        || new_dependencies.is_unverified()
+        || new_files_or_modules.is_flagged()
+        || new_files_or_modules.is_unverified()
+        || public_api_or_schema.is_flagged()
+        || public_api_or_schema.is_unverified()
+        || module_links.is_flagged()
+        || module_links.is_unverified();
+
+    ArchReport {
+        new_dependencies,
+        new_files_or_modules,
+        public_api_or_schema,
+        module_links,
+        requires_frontier_review,
+    }
+}
+
+pub fn check_architecture_worktree(
+    git_exe: &Path,
+    wt_dir: &Path,
+    base_sha: &str,
+    allow: &AllowSpec,
+    codegraph_available: bool,
+) -> Result<ArchReport, String> {
+    let mut added_files = BTreeSet::new();
+    let status = git::git_cmd(git_exe, wt_dir, &["diff", "--name-status", base_sha])?;
+    if status.success {
+        for line in status.stdout.lines() {
+            let parts: Vec<&str> = line.trim().split('\t').collect();
+            if parts.len() >= 2 && parts[0].starts_with('A') {
+                added_files.insert(parts[1].replace('\\', "/"));
+            }
+        }
+    }
+    let untracked = git::git_cmd(
+        git_exe,
+        wt_dir,
+        &["ls-files", "--others", "--exclude-standard"],
+    )?;
+    if untracked.success {
+        for line in untracked.stdout.lines() {
+            let p = line.trim().replace('\\', "/");
+            if !p.is_empty() {
+                added_files.insert(p);
+            }
+        }
+    }
+    let diff = git::git_cmd(git_exe, wt_dir, &["diff", "-U3", base_sha])?;
+    if !diff.success {
+        return Err(format!("git diff failed against '{base_sha}': {}", diff.stderr));
+    }
+    let added_vec: Vec<String> = added_files.into_iter().collect();
+    Ok(check_architecture(allow, &added_vec, &diff.stdout, codegraph_available))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +1318,89 @@ mod tests {
         assert!(detect_zero_tests("? pkg [no tests to run]", ""));
         assert!(detect_zero_tests("# tests 0\n# pass 0\n", ""));
         assert!(detect_zero_tests("No test files found, exiting with code 0", ""));
+    }
+
+    #[test]
+    fn arch_new_dependencies_pass_and_fail_fixtures() {
+        let allow = AllowSpec::default();
+        let clean_diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-fn x() {}\n+fn x() { let _ = 1; }\n";
+        assert_eq!(check_architecture(&allow, &[], clean_diff, true).new_dependencies, ArchStatus::Pass);
+
+        let cargo_diff = "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,3 @@\n [dependencies]\n serde = \"1\"\n+serde_yaml = \"0.9\"\n";
+        assert!(check_architecture(&allow, &[], cargo_diff, true).new_dependencies.is_flagged());
+
+        let allowed = AllowSpec { new_dependency: true, ..AllowSpec::default() };
+        assert_eq!(check_architecture(&allowed, &[], cargo_diff, true).new_dependencies, ArchStatus::Allowed);
+    }
+
+    #[test]
+    fn arch_new_files_or_modules_pass_and_fail_fixtures() {
+        let allow = AllowSpec::default();
+        let clean_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-fn p() {}\n+fn p() { let _ = 0; }\n";
+        assert_eq!(check_architecture(&allow, &[], clean_diff, true).new_files_or_modules, ArchStatus::Pass);
+
+        assert!(check_architecture(&allow, &["src/new_helper.rs".to_string()], "", true)
+            .new_files_or_modules
+            .is_flagged());
+
+        let mod_diff = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,1 +1,2 @@\n mod config;\n+mod sneaky;\n";
+        assert!(check_architecture(&allow, &[], mod_diff, true)
+            .new_files_or_modules
+            .is_flagged());
+
+        let allowed = AllowSpec { new_files: true, ..AllowSpec::default() };
+        assert_eq!(
+            check_architecture(&allowed, &["src/new_helper.rs".to_string()], mod_diff, true)
+                .new_files_or_modules,
+            ArchStatus::Allowed
+        );
+    }
+
+    #[test]
+    fn arch_public_api_or_schema_pass_and_fail_fixtures() {
+        let allow = AllowSpec::default();
+        let private_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-fn helper() {}\n+fn helper() { let _ = 1; }\n";
+        let ok = check_architecture(&allow, &[], private_diff, true);
+        assert_eq!(ok.public_api_or_schema, ArchStatus::Pass);
+        assert_eq!(ok.public_api_note(), "no public API change");
+
+        let pub_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-pub fn parse(s: &str) {}\n+pub fn parse(s: &str, strict: bool) {}\n";
+        let flagged = check_architecture(&allow, &[], pub_diff, true);
+        assert!(flagged.public_api_or_schema.is_flagged());
+        assert_eq!(flagged.public_api_note(), "public API changed");
+
+        let schema_diff = "--- a/schema.sql\n+++ b/schema.sql\n@@ -1,1 +1,2 @@\n CREATE TABLE users (id INT);\n+ALTER TABLE users ADD COLUMN role TEXT;\n";
+        assert!(check_architecture(&allow, &[], schema_diff, true)
+            .public_api_or_schema
+            .is_flagged());
+
+        let allowed = AllowSpec { public_api_change: true, ..AllowSpec::default() };
+        assert_eq!(
+            check_architecture(&allowed, &[], pub_diff, true).public_api_or_schema,
+            ArchStatus::Allowed
+        );
+    }
+
+    #[test]
+    fn arch_module_links_and_codegraph_unverified_fixtures() {
+        let allow = AllowSpec::default();
+        let clean_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-let x = 1;\n+let x = 2;\n";
+
+        // Passing fixture when codegraph is available.
+        let with_cg = check_architecture(&allow, &[], clean_diff, true);
+        assert_eq!(with_cg.module_links, ArchStatus::Pass);
+        assert!(!with_cg.requires_frontier_review);
+
+        // Step 0.3 fallback: when codegraph is unavailable, mark unverified and require review.
+        let without_cg = check_architecture(&allow, &[], clean_diff, false);
+        assert!(without_cg.module_links.is_unverified());
+        assert!(without_cg.requires_frontier_review);
+        assert_eq!(without_cg.unverified_names(), vec!["module_links"]);
+
+        // Failing fixture: explicit new cross-module import.
+        let link_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,2 @@\n+use crate::eval::compute;\n fn parse() {}\n";
+        let flagged = check_architecture(&allow, &[], link_diff, false);
+        assert!(flagged.module_links.is_flagged());
+        assert!(flagged.requires_frontier_review);
     }
 }
