@@ -1974,6 +1974,31 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
             if pre_refusal_reasons.is_empty() {
                 if let Some(card) = task_card_opt {
+                    match context::build_context_packet(
+                        &wt_dir,
+                        card,
+                        &context::ContextConfig::default(),
+                    ) {
+                        Ok(packet) => {
+                            let packet_path = task_log_dir.join("context_packet.md");
+                            let _ = fs::write(&packet_path, &packet.markdown);
+                            log_line!(
+                                quiet,
+                                "Context packet for '{}': ~{}/{} tokens",
+                                task.name,
+                                packet.estimated_tokens,
+                                packet.budget
+                            );
+                        }
+                        Err(reason) => {
+                            pre_refusal_reasons.push(reason);
+                        }
+                    }
+                }
+            }
+
+            if pre_refusal_reasons.is_empty() {
+                if let Some(card) = task_card_opt {
                     if gate::requires_pre_worker_failure(&card.task_type, &card.accept) {
                         log_line!(quiet, "Running pre-worker acceptance check for '{}'...", task.name);
                         let pre_stdout = task_log_dir.join("pre_accept_stdout.log");

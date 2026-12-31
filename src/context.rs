@@ -1,3 +1,5 @@
+use crate::task_card::TaskCard;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -195,6 +197,318 @@ pub fn find_symbol_in_worktree(wt_dir: &Path, symbol: &str) -> Vec<SymbolHit> {
     hits
 }
 
+// --- context packet builder (step 3.2) ---
+
+pub const DEFAULT_CONTEXT_TOKEN_BUDGET: usize = 20_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextConfig {
+    pub token_budget: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerSignature {
+    pub path: String,
+    pub line: usize,
+    pub symbol: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConventionFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPacket {
+    pub markdown: String,
+    pub estimated_tokens: usize,
+    pub budget: usize,
+    pub symbol_sources: Vec<SymbolHit>,
+    pub caller_signatures: Vec<CallerSignature>,
+    pub affected_tests: Vec<String>,
+    pub conventions: Vec<ConventionFile>,
+}
+
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.len().div_ceil(4)
+    }
+}
+
+fn is_signature_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("fn ")
+        || t.starts_with("pub fn ")
+        || t.starts_with("pub(crate) fn ")
+        || t.starts_with("async fn ")
+        || t.starts_with("pub async fn ")
+        || t.starts_with("def ")
+        || t.starts_with("async def ")
+        || t.starts_with("function ")
+        || t.starts_with("export function ")
+        || t.starts_with("func ")
+}
+
+fn is_test_path(rel: &str) -> bool {
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || file_name.starts_with("test_")
+        || file_name.contains("_test.")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+}
+
+pub fn find_caller_signatures(wt_dir: &Path, symbols: &[String]) -> Vec<CallerSignature> {
+    let mut clean_symbols: Vec<&str> = symbols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    clean_symbols.sort();
+    clean_symbols.dedup();
+    if clean_symbols.is_empty() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
+    collect_worktree_files(wt_dir, wt_dir, &mut files);
+
+    let mut callers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in files {
+        if !is_source_file(&path) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        let rel = to_rel_slash(wt_dir, &path);
+
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            for sym in &clean_symbols {
+                if !contains_identifier(trimmed, sym) || is_definition_line(trimmed, sym) {
+                    continue;
+                }
+                let sig = (0..=idx)
+                    .rev()
+                    .find_map(|k| is_signature_header(lines[k]).then(|| lines[k].trim().to_string()))
+                    .unwrap_or_else(|| trimmed.to_string());
+                let key = (rel.clone(), idx + 1, (*sym).to_string());
+                if seen.insert(key) {
+                    callers.push(CallerSignature {
+                        path: rel.clone(),
+                        line: idx + 1,
+                        symbol: (*sym).to_string(),
+                        signature: sig,
+                    });
+                }
+            }
+        }
+    }
+
+    callers.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    callers
+}
+
+pub fn find_affected_tests(wt_dir: &Path, card: &TaskCard) -> Vec<String> {
+    let mut tests = BTreeSet::new();
+    for tf in &card.accept.test_files {
+        let t = tf.trim().replace('\\', "/");
+        if !t.is_empty() {
+            tests.insert(t);
+        }
+    }
+    for st in &card.accept.supplied_tests {
+        let t = st.path.trim().replace('\\', "/");
+        if !t.is_empty() {
+            tests.insert(t);
+        }
+    }
+
+    let symbols: Vec<&str> = card
+        .symbols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !symbols.is_empty() {
+        let mut files = Vec::new();
+        collect_worktree_files(wt_dir, wt_dir, &mut files);
+        for path in files {
+            let rel = to_rel_slash(wt_dir, &path);
+            if !is_test_path(&rel) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path) {
+                if symbols.iter().any(|sym| contains_identifier(&content, sym)) {
+                    tests.insert(rel);
+                }
+            }
+        }
+    }
+
+    tests.into_iter().collect()
+}
+
+pub fn load_project_conventions(wt_dir: &Path) -> Vec<ConventionFile> {
+    const CANDIDATES: &[&str] = &[
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CONTRIBUTING.md",
+        "rustfmt.toml",
+        ".editorconfig",
+    ];
+    let mut out = Vec::new();
+    for rel in CANDIDATES {
+        let full = wt_dir.join(rel);
+        if full.is_file() {
+            if let Ok(content) = fs::read_to_string(&full) {
+                let normalized = content.replace("\r\n", "\n");
+                out.push(ConventionFile {
+                    path: (*rel).to_string(),
+                    content: normalized,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Builds a deterministic context packet for a delegated task strictly from `wt_dir`.
+/// Refuses the task if the full packet exceeds `cfg.token_budget`; never silently truncates.
+pub fn build_context_packet(
+    wt_dir: &Path,
+    card: &TaskCard,
+    cfg: &ContextConfig,
+) -> Result<ContextPacket, String> {
+    let mut sorted_symbols: Vec<String> = card
+        .symbols
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted_symbols.sort();
+    sorted_symbols.dedup();
+
+    let mut symbol_sources = Vec::new();
+    let mut seen_hits = BTreeSet::new();
+    for sym in &sorted_symbols {
+        for hit in find_symbol_in_worktree(wt_dir, sym) {
+            if seen_hits.insert((hit.path.clone(), hit.line)) {
+                symbol_sources.push(hit);
+            }
+        }
+    }
+    symbol_sources.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+
+    let caller_signatures = find_caller_signatures(wt_dir, &sorted_symbols);
+    let affected_tests = find_affected_tests(wt_dir, card);
+    let conventions = load_project_conventions(wt_dir);
+
+    let mut sorted_bounds = card.write_bounds.clone();
+    sorted_bounds.sort();
+    sorted_bounds.dedup();
+
+    let mut md = String::new();
+    md.push_str("# Context Packet\n\n");
+
+    md.push_str("## Task Card\n\n```json\n");
+    let card_json = serde_json::to_string_pretty(card)
+        .map_err(|e| format!("failed to serialize task card: {e}"))?;
+    md.push_str(&card_json);
+    md.push_str("\n```\n\n");
+
+    md.push_str("## Write Bounds\n\n");
+    if sorted_bounds.is_empty() {
+        md.push_str("- (none)\n");
+    } else {
+        for b in &sorted_bounds {
+            md.push_str(&format!("- `{b}`\n"));
+        }
+    }
+    md.push('\n');
+
+    md.push_str("## Symbol Source\n\n");
+    if symbol_sources.is_empty() {
+        md.push_str("(no matching symbol definitions found in worktree)\n\n");
+    } else {
+        for hit in &symbol_sources {
+            md.push_str(&format!("### `{}:{}`\n\n```\n{}\n```\n\n", hit.path, hit.line, hit.source_snippet));
+        }
+    }
+
+    md.push_str("## Caller Signatures\n\n");
+    if caller_signatures.is_empty() {
+        md.push_str("(no callers found in worktree)\n\n");
+    } else {
+        for c in &caller_signatures {
+            md.push_str(&format!("- `{}:{}` ({}) — `{}`\n", c.path, c.line, c.symbol, c.signature));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Affected Tests\n\n");
+    if affected_tests.is_empty() {
+        md.push_str("(none identified)\n\n");
+    } else {
+        for t in &affected_tests {
+            md.push_str(&format!("- `{t}`\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Project Conventions\n\n");
+    if conventions.is_empty() {
+        md.push_str("(no convention files found)\n");
+    } else {
+        for c in &conventions {
+            md.push_str(&format!("### `{}`\n\n{}\n\n", c.path, c.content.trim_end()));
+        }
+    }
+
+    let estimated_tokens = estimate_tokens(&md);
+    if estimated_tokens > cfg.token_budget {
+        return Err(format!(
+            "refused: context packet exceeds budget ({estimated_tokens} > {} tokens); refusing without truncation",
+            cfg.token_budget
+        ));
+    }
+
+    Ok(ContextPacket {
+        markdown: md,
+        estimated_tokens,
+        budget: cfg.token_budget,
+        symbol_sources,
+        caller_signatures,
+        affected_tests,
+        conventions,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +607,86 @@ mod tests {
         );
         assert!(task_audit.secure, "audit should remain clean: {task_audit:?}");
         assert!(task_audit.out_of_bounds_files.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_card() -> TaskCard {
+        use crate::task_card::{AcceptSpec, AllowSpec};
+        TaskCard {
+            task_type: "lint_fix".to_string(),
+            goal: "Update parse_token cleanly".to_string(),
+            symbols: vec!["parse_token".to_string()],
+            decisions: vec!["Keep signature unchanged".to_string()],
+            write_bounds: vec!["src/parser.rs".to_string()],
+            accept: AcceptSpec {
+                cmd: "cargo test parser".to_string(),
+                test_files: vec!["tests/parser_test.rs".to_string()],
+                supplied_tests: vec![],
+                cases: vec![],
+            },
+            allow: AllowSpec::default(),
+        }
+    }
+
+    #[test]
+    fn context_packet_is_deterministic_and_complete() {
+        let dir = make_temp_dir("packet-det");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("AGENTS.md"),
+            "Always run cargo test before finishing.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/parser.rs"),
+            "pub fn parse_token(s: &str) -> &str {\n    s.trim()\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/main.rs"),
+            "pub fn run_all() {\n    let _ = crate::parser::parse_token(\"hi\");\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tests/parser_test.rs"),
+            "#[test]\nfn parses() { assert_eq!(parse_token(\" x \"), \"x\"); }\n",
+        )
+        .unwrap();
+
+        let card = sample_card();
+        let cfg = ContextConfig::default();
+        let p1 = build_context_packet(&dir, &card, &cfg).unwrap();
+        let p2 = build_context_packet(&dir, &card, &cfg).unwrap();
+
+        assert_eq!(p1.markdown, p2.markdown);
+        assert_eq!(p1.estimated_tokens, p2.estimated_tokens);
+        assert!(p1.markdown.contains("## Task Card"));
+        assert!(p1.markdown.contains("## Write Bounds"));
+        assert!(p1.markdown.contains("## Symbol Source"));
+        assert!(p1.markdown.contains("## Caller Signatures"));
+        assert!(p1.markdown.contains("## Affected Tests"));
+        assert!(p1.markdown.contains("## Project Conventions"));
+        assert!(p1.markdown.contains("pub fn parse_token"));
+        assert!(p1.markdown.contains("pub fn run_all()"));
+        assert!(p1.markdown.contains("tests/parser_test.rs"));
+        assert!(p1.markdown.contains("Always run cargo test"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_packet_refuses_when_over_budget_without_truncation() {
+        let dir = make_temp_dir("packet-budget");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/parser.rs"), "pub fn parse_token() {}\n").unwrap();
+
+        let card = sample_card();
+        let tiny_cfg = ContextConfig { token_budget: 20 };
+        let err = build_context_packet(&dir, &card, &tiny_cfg).unwrap_err();
+        assert!(err.contains("exceeds budget"), "unexpected error: {err}");
+        assert!(err.contains("without truncation"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
