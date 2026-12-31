@@ -1741,7 +1741,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             );
             let task_card_opt = task.task_card.as_ref();
             let is_delegated = task_card_opt.is_some();
-            let effective_write_bounds: Vec<String> = match task_card_opt {
+            let mut effective_write_bounds: Vec<String> = match task_card_opt {
                 Some(card) if !card.write_bounds.is_empty() => card.write_bounds.clone(),
                 _ => task.write_bounds.clone(),
             };
@@ -2074,7 +2074,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 continue;
             }
 
-            let max_attempts = max_retries.saturating_add(1);
+            let mut max_attempts = max_retries.saturating_add(1);
+            let mut scope_expanded = false;
             let mut attempt_history: Vec<AttemptSummary> = Vec::new();
             let mut stopped_reason: Option<String> = None;
 
@@ -2108,7 +2109,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             let mut task_telemetry = Telemetry::default();
             let task_start = Instant::now();
 
-            for attempt in 1..=max_attempts {
+            let mut attempt: u32 = 0;
+            while attempt < max_attempts {
+                attempt += 1;
                 attempts_done = attempt;
                 job_state.current_task = Some(task.name.clone());
                 job_state.current_attempt = Some(attempt);
@@ -2339,6 +2342,69 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
                 if let Some(card) = task_card_opt {
                     let security_or_protected = !last_audit.secure || protected_violated;
+                    if !security_or_protected && last_audit.worker_status == "BLOCKED" {
+                        if let Some(req_path) =
+                            context::parse_blocked_needs(&last_audit.last_message)
+                        {
+                            match context::evaluate_needs_request(
+                                &req_path,
+                                &effective_write_bounds,
+                                &policy::PolicyConfig::default(),
+                                scope_expanded,
+                            ) {
+                                context::NeedsDecision::Grant { path } => {
+                                    effective_write_bounds.push(path.clone());
+                                    scope_expanded = true;
+                                    max_attempts = max_attempts.saturating_add(1);
+                                    let next_attempt_dir = task_log_dir
+                                        .join("attempts")
+                                        .join(format!("attempt-{}", attempt + 1));
+                                    fs::create_dir_all(&next_attempt_dir).map_err(|e| {
+                                        format!(
+                                            "Failed to create {}: {e}",
+                                            next_attempt_dir.display()
+                                        )
+                                    })?;
+                                    let fb_path = next_attempt_dir.join("feedback.txt");
+                                    let fb_text = format!(
+                                        "# Scope Expansion Granted\n\n\
+                                        Your request `BLOCKED: NEEDS {path}` was granted (once; no further expansions are allowed).\n\n\
+                                        Updated `write_bounds`: {}\n\n\
+                                        Complete the task and end with `STATUS: PASS`, `STATUS: FAIL`, or `STATUS: BLOCKED`.\n",
+                                        effective_write_bounds.join(", ")
+                                    );
+                                    fs::write(&fb_path, fb_text).map_err(|e| {
+                                        format!("Failed to write {}: {e}", fb_path.display())
+                                    })?;
+                                    log_line!(
+                                        quiet,
+                                        "Granted one-time scope expansion '{}' for '{}'.",
+                                        path,
+                                        task.name
+                                    );
+                                    pending_feedback = Some((fb_path, false));
+                                    continue;
+                                }
+                                context::NeedsDecision::NeedsDecision { reason } => {
+                                    let two_line = format_two_line_reason(
+                                        &format!("BLOCKED: NEEDS {req_path}"),
+                                        &reason,
+                                    );
+                                    stopped_reason = Some(two_line.join(" | "));
+                                    last_delegation_outcome =
+                                        Some(DelegationOutcome::NeedsDecision);
+                                    last_delegation_reasons = two_line;
+                                    log_line!(
+                                        quiet,
+                                        "Delegated task '{}' returned NEEDS_DECISION: {reason}",
+                                        task.name
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     match decide_delegated_retry_action(
                         attempt,
                         max_attempts,

@@ -1,3 +1,5 @@
+use crate::job::normalize_bound;
+use crate::policy::{self, PolicyConfig};
 use crate::task_card::TaskCard;
 use std::collections::BTreeSet;
 use std::fs;
@@ -509,6 +511,111 @@ pub fn build_context_packet(
     })
 }
 
+// --- BLOCKED: NEEDS <path> scope expansion (step 3.3) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedsDecision {
+    Grant { path: String },
+    NeedsDecision { reason: String },
+}
+
+pub fn parse_blocked_needs(message: &str) -> Option<String> {
+    for line in message.lines() {
+        let trimmed = line.trim();
+        let prefix = "blocked: needs ";
+        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = trimmed[prefix.len()..]
+                .trim()
+                .trim_matches(|c| matches!(c, '`' | '"' | '\'' | ',' | ';'));
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parent_module_dir(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+/// Evaluates a worker's `BLOCKED: NEEDS <path>` request.
+/// Grants it only once, inside the same module as an existing write bound,
+/// within `policy.max_files`, and not matching any risk pattern.
+pub fn evaluate_needs_request(
+    requested_raw: &str,
+    current_bounds: &[String],
+    policy: &PolicyConfig,
+    already_granted: bool,
+) -> NeedsDecision {
+    if already_granted {
+        return NeedsDecision::NeedsDecision {
+            reason: "already granted one scope expansion for this task".to_string(),
+        };
+    }
+
+    let norm = match normalize_bound(requested_raw) {
+        Ok(p) if p != "." => p,
+        Ok(_) => {
+            return NeedsDecision::NeedsDecision {
+                reason: "requested path '.' is unbounded".to_string(),
+            };
+        }
+        Err(e) => {
+            return NeedsDecision::NeedsDecision {
+                reason: format!("invalid requested path '{requested_raw}': {e}"),
+            };
+        }
+    };
+
+    if current_bounds
+        .iter()
+        .any(|b| b.replace('\\', "/").eq_ignore_ascii_case(&norm))
+    {
+        return NeedsDecision::NeedsDecision {
+            reason: format!("requested path '{norm}' is already in write_bounds"),
+        };
+    }
+
+    if let Some(matched) = policy::matches_risk_pattern(&norm, &policy.risk_patterns) {
+        return NeedsDecision::NeedsDecision {
+            reason: format!("requested path '{norm}' matches risk pattern '{matched}'"),
+        };
+    }
+
+    let req_dir = parent_module_dir(&norm);
+    let same_module = current_bounds.iter().any(|b| {
+        let b_norm = b.replace('\\', "/");
+        let b_trimmed = b_norm.trim_end_matches('/');
+        parent_module_dir(b_trimmed).eq_ignore_ascii_case(req_dir)
+    });
+    if !same_module {
+        return NeedsDecision::NeedsDecision {
+            reason: format!("requested path '{norm}' is outside the current module"),
+        };
+    }
+
+    let mut unique: BTreeSet<String> = current_bounds
+        .iter()
+        .map(|b| b.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+        .collect();
+    unique.insert(norm.to_ascii_lowercase());
+    if unique.len() > policy.max_files {
+        return NeedsDecision::NeedsDecision {
+            reason: format!(
+                "adding '{norm}' would reach {} files (limit: {})",
+                unique.len(),
+                policy.max_files
+            ),
+        };
+    }
+
+    NeedsDecision::Grant { path: norm }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,5 +796,70 @@ mod tests {
         assert!(err.contains("without truncation"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_needs_grants_once_inside_module_and_within_limit() {
+        let policy = PolicyConfig::default();
+        let bounds = vec!["src/parser.rs".to_string()];
+
+        assert_eq!(
+            parse_blocked_needs("I am stuck.\nBLOCKED: NEEDS `src/lexer.rs`\n"),
+            Some("src/lexer.rs".to_string())
+        );
+        assert_eq!(parse_blocked_needs("STATUS: PASS"), None);
+
+        let granted = evaluate_needs_request("src/lexer.rs", &bounds, &policy, false);
+        assert_eq!(
+            granted,
+            NeedsDecision::Grant {
+                path: "src/lexer.rs".to_string()
+            }
+        );
+
+        // Second request is refused -> NEEDS_DECISION.
+        let second = evaluate_needs_request("src/tokens.rs", &bounds, &policy, true);
+        assert!(matches!(second, NeedsDecision::NeedsDecision { reason } if reason.contains("already granted")));
+    }
+
+    #[test]
+    fn blocked_needs_returns_needs_decision_outside_module_over_limit_or_risky() {
+        let policy = PolicyConfig::default();
+
+        // Outside module.
+        let cross_mod = evaluate_needs_request(
+            "src/other/helper.rs",
+            &["src/parser/mod.rs".to_string()],
+            &policy,
+            false,
+        );
+        assert!(matches!(cross_mod, NeedsDecision::NeedsDecision { reason } if reason.contains("outside the current module")));
+
+        // Exceeds file limit (default 3).
+        let over_limit = evaluate_needs_request(
+            "src/d.rs",
+            &["src/a.rs".to_string(), "src/b.rs".to_string(), "src/c.rs".to_string()],
+            &policy,
+            false,
+        );
+        assert!(matches!(over_limit, NeedsDecision::NeedsDecision { reason } if reason.contains("limit: 3")));
+
+        // Risk path.
+        let risky = evaluate_needs_request(
+            "src/auth.rs",
+            &["src/parser.rs".to_string()],
+            &policy,
+            false,
+        );
+        assert!(matches!(risky, NeedsDecision::NeedsDecision { reason } if reason.contains("risk pattern")));
+
+        // Invalid path traversal.
+        let invalid = evaluate_needs_request(
+            "../outside.rs",
+            &["src/parser.rs".to_string()],
+            &policy,
+            false,
+        );
+        assert!(matches!(invalid, NeedsDecision::NeedsDecision { .. }));
     }
 }
