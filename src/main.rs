@@ -218,7 +218,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    Mcp,
+    Mcp {
+        #[arg(long)]
+        lean: bool,
+    },
     Run {
         #[arg(value_name = "JOB")]
         job_pos: Option<String>,
@@ -1186,7 +1189,7 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => emit_json_or_stderr(&err, json),
         },
-        Some(Commands::Mcp) => match mcp::run_mcp_server(cli.config.as_deref()) {
+        Some(Commands::Mcp { lean }) => match mcp::run_mcp_server(cli.config.as_deref(), lean) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("MCP ERROR: {err}");
@@ -1481,7 +1484,7 @@ fn main() -> ExitCode {
                 | Some(Commands::Cancel { .. })
                 | Some(Commands::Logs { .. })
                 | Some(Commands::Diff { .. })
-                | Some(Commands::Mcp)
+                | Some(Commands::Mcp { .. })
                 | Some(Commands::Run { .. })
                 | Some(Commands::Resume { .. }) => unreachable!(),
                 None => shell::run_shell(cli.config.as_deref()),

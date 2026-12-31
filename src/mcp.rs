@@ -625,7 +625,31 @@ fn call_tool(
     }
 }
 
+fn lean_tool_definitions() -> Value {
+    let all = tool_definitions();
+    let filtered: Vec<Value> = all
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| matches!(t.get("name").and_then(Value::as_str), Some("delegate" | "result" | "apply")))
+        .collect();
+    Value::Array(filtered)
+}
+
+fn is_lean_tool(name: &str) -> bool {
+    matches!(name, "delegate" | "result" | "apply")
+}
+
 pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Option<Value> {
+    handle_jsonrpc_message_mode(config_override, line, false)
+}
+
+pub fn handle_jsonrpc_message_mode(
+    config_override: Option<&Path>,
+    line: &str,
+    lean: bool,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -653,6 +677,11 @@ pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Opt
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2024-11-05");
+            let instructions = if lean {
+                "Lean delegation mode. Tools: delegate(card, project_dir), result(job_id), apply(job_id). Never poll in a loop; never repair a returned diff; redo returned work directly."
+            } else {
+                "Cold-orchestrate isolated local Pi jobs without polling. Loop: automationjob_validate_job -> automationjob_run_job(detach=true) -> end turn -> automationjob_status / automationjob_get_handoff on wake. Never merge UNSECURE branches. See skill `automationjob-orchestration` for full spec, handoff, and inspection workflows."
+            };
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -663,7 +692,7 @@ pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Opt
                         "name": "automationjob",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Cold-orchestrate isolated local Pi jobs without polling. Loop: automationjob_validate_job -> automationjob_run_job(detach=true) -> end turn -> automationjob_status / automationjob_get_handoff on wake. Never merge UNSECURE branches. See skill `automationjob-orchestration` for full spec, handoff, and inspection workflows."
+                    "instructions": instructions
                 }
             }))
         }
@@ -672,14 +701,34 @@ pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Opt
             "id": id,
             "result": {}
         })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": tool_definitions() }
-        })),
+        "tools/list" => {
+            let tools = if lean {
+                lean_tool_definitions()
+            } else {
+                tool_definitions()
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            }))
+        }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if lean && !is_lean_tool(tool_name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("Tool '{tool_name}' is not available in --lean mode (only delegate, result, apply).")
+                        }],
+                        "isError": true
+                    }
+                }));
+            }
             match call_tool(config_override, tool_name, &tool_args) {
                 Ok(val) => {
                     let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
@@ -710,7 +759,7 @@ pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Opt
     }
 }
 
-pub fn run_mcp_server(config_override: Option<&Path>) -> Result<(), String> {
+pub fn run_mcp_server(config_override: Option<&Path>, lean: bool) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -720,7 +769,7 @@ pub fn run_mcp_server(config_override: Option<&Path>) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(resp) = handle_jsonrpc_message(config_override, trimmed) {
+        if let Some(resp) = handle_jsonrpc_message_mode(config_override, trimmed, lean) {
             let out = serde_json::to_string(&resp)
                 .map_err(|e| format!("Failed serializing MCP response: {e}"))?;
             writeln!(stdout, "{out}").map_err(|e| format!("Failed writing MCP stdout: {e}"))?;
@@ -787,5 +836,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn mcp_lean_mode_exposes_only_delegate_result_apply() {
+        let tools = handle_jsonrpc_message_mode(
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            true,
+        )
+        .unwrap();
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["delegate", "result", "apply"]);
+
+        let blocked = handle_jsonrpc_message_mode(
+            None,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"automationjob_list_jobs","arguments":{}}}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--lean"));
+
+        let full = handle_jsonrpc_message_mode(
+            None,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 18);
     }
 }
