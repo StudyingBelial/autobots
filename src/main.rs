@@ -9,6 +9,7 @@ mod history;
 mod job;
 mod mcp;
 mod orchestrate;
+mod policy;
 mod redact;
 mod runner;
 mod sandbox;
