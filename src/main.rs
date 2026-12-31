@@ -14,6 +14,7 @@ mod runner;
 mod sandbox;
 mod setup;
 mod shell;
+mod task_card;
 mod telemetry;
 
 use clap::{Parser, Subcommand};

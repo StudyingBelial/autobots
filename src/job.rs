@@ -1,4 +1,5 @@
 use crate::config::{normalize_stop_condition, DependencyMode};
+use crate::task_card::{self, TaskCard};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -53,6 +54,8 @@ pub struct TaskSpec {
     pub max_retries: Option<u32>,
     #[serde(default)]
     pub stop_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub task_card: Option<TaskCard>,
 }
 
 fn default_bounds() -> Vec<String> {
@@ -72,6 +75,7 @@ pub struct ValidatedTask {
     pub task_timeout_secs: Option<u64>,
     pub max_retries: Option<u32>,
     pub stop_on: Option<Vec<String>>,
+    pub task_card: Option<TaskCard>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +295,16 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
             )?),
             None => None,
         };
+        let task_card_path = task_dir.join("task_card.json");
+        let loaded_card = match spec.task_card {
+            Some(mut card) => {
+                task_card::normalize_task_card(&mut card)
+                    .map_err(|e| format!("Invalid task_card for task '{task_name}': {e}"))?;
+                Some(card)
+            }
+            None if task_card_path.is_file() => Some(task_card::load_task_card(&task_card_path)?),
+            None => None,
+        };
 
         tasks.push(ValidatedTask {
             name: task_name,
@@ -304,6 +318,7 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
             task_timeout_secs: spec.task_timeout_secs.filter(|t| *t > 0),
             max_retries: spec.max_retries,
             stop_on: task_stop_on,
+            task_card: loaded_card,
         });
     }
 
@@ -443,7 +458,87 @@ mod tests {
         assert_eq!(t1.task_timeout_secs, None);
         assert_eq!(t1.max_retries, None);
         assert_eq!(t1.stop_on, None);
+        assert_eq!(t1.task_card, None);
 
+        let _ = fs::remove_dir_all(job_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn load_job_accepts_unknown_manifest_fields_and_loads_task_card() {
+        let job_dir = make_temp_job(
+            r#"{
+                "project_dir": "__PROJECT__",
+                "legacy_extra": "ignored",
+                "execution_order": [
+                    {
+                        "name": "impl",
+                        "unknown_task_field": 42,
+                        "task_card": {
+                            "task_type": "lint_fix",
+                            "goal": "Clear warnings",
+                            "write_bounds": ["src/parser.rs"],
+                            "accept": { "cmd": "cargo check", "test_files": [] },
+                            "allow": { "new_files": false, "new_dependency": false, "public_api_change": false }
+                        }
+                    }
+                ]
+            }"#,
+            &["impl"],
+        );
+        let loaded = load_job(&job_dir).unwrap();
+        let card = loaded.tasks[0].task_card.as_ref().unwrap();
+        assert_eq!(card.task_type, "lint_fix");
+        assert_eq!(card.write_bounds, vec!["src/parser.rs"]);
+        let _ = fs::remove_dir_all(job_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn load_job_rejects_unknown_field_inside_task_card() {
+        let job_dir = make_temp_job(
+            r#"{
+                "project_dir": "__PROJECT__",
+                "execution_order": [
+                    {
+                        "name": "impl",
+                        "task_card": {
+                            "task_type": "lint_fix",
+                            "goal": "Clear warnings",
+                            "accept": { "cmd": "cargo check" },
+                            "unexpected": true
+                        }
+                    }
+                ]
+            }"#,
+            &["impl"],
+        );
+        assert!(load_job(&job_dir).is_err());
+        let _ = fs::remove_dir_all(job_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn load_job_loads_sibling_task_card_json_file() {
+        let job_dir = make_temp_job(
+            r#"{
+                "project_dir": "__PROJECT__",
+                "execution_order": [
+                    { "name": "impl" }
+                ]
+            }"#,
+            &["impl"],
+        );
+        fs::write(
+            job_dir.join("impl").join("task_card.json"),
+            r#"{
+                "task_type": "pattern_edit",
+                "goal": "Rename helper",
+                "write_bounds": ["src/a.rs"],
+                "accept": { "cmd": "cargo test" }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_job(&job_dir).unwrap();
+        let card = loaded.tasks[0].task_card.as_ref().unwrap();
+        assert_eq!(card.task_type, "pattern_edit");
         let _ = fs::remove_dir_all(job_dir.parent().unwrap());
     }
 }
