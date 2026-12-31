@@ -63,8 +63,14 @@ fn resolve_delegate_agent(cfg: &Config, requested: Option<&str>) -> Option<Strin
     list.first().map(|a| a.name.clone())
 }
 
-fn refused_json(reason: impl Into<String>) -> Value {
+fn refused_json(cfg: &Config, card_value: &Value, reason: impl Into<String>) -> Value {
     let cleaned = reason.into().replace(['\r', '\n'], " ").trim().to_string();
+    let base_dir = if !cfg.base_dir.trim().is_empty() {
+        PathBuf::from(&cfg.base_dir)
+    } else {
+        PathBuf::from(&cfg.logs_dir)
+    };
+    let _ = crate::telemetry::record_refusal(&base_dir, card_value, &cleaned);
     json!({
         "accepted": false,
         "status": "refused",
@@ -99,35 +105,39 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         .map_err(|e| format!("Failed to serialize task card: {e}"))?;
     let card = match task_card::parse_task_card(&raw_card) {
         Ok(c) => c,
-        Err(e) => return Ok(refused_json(e)),
+        Err(e) => return Ok(refused_json(cfg, req.card_value, e)),
     };
 
     if let policy::Eligibility::Refused(reason) =
         policy::check_eligibility(&card, &policy::PolicyConfig::default())
     {
-        return Ok(refused_json(reason));
+        return Ok(refused_json(cfg, req.card_value, reason));
     }
 
     let test_files = crate::gate::effective_test_files(&card.accept);
     if let Err(reason) = crate::gate::check_test_write_overlap(&card.write_bounds, &test_files) {
-        return Ok(refused_json(reason));
+        return Ok(refused_json(cfg, req.card_value, reason));
     }
 
     let project_trimmed = req.project_dir.trim();
     if project_trimmed.is_empty() || !Path::new(project_trimmed).is_dir() {
-        return Ok(refused_json(format!(
-            "refused: project_dir does not exist: {project_trimmed}"
-        )));
+        return Ok(refused_json(
+            cfg,
+            req.card_value,
+            format!("refused: project_dir does not exist: {project_trimmed}"),
+        ));
     }
 
     let git_exe = resolve_git_exe();
     let current_branch = match git::verify_clean_repo(&git_exe, Path::new(project_trimmed)) {
         Ok(b) => b,
-        Err(e) => return Ok(refused_json(format!("refused: {e}"))),
+        Err(e) => return Ok(refused_json(cfg, req.card_value, format!("refused: {e}"))),
     };
 
     let Some(agent_name) = resolve_delegate_agent(cfg, req.agent) else {
         return Ok(refused_json(
+            cfg,
+            req.card_value,
             "refused: no agent available (pass 'agent' or configure agents_dir)",
         ));
     };
@@ -370,6 +380,50 @@ pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
         &branch,
         &merge_msg,
     );
+
+    if out.applied {
+        let commit_sha = git::git_cmd(
+            &git_exe,
+            Path::new(&summary.project_dir),
+            &["rev-parse", &out.target_branch],
+        )
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| o.stdout.trim().to_string());
+        let ledger = crate::trust::ledger_path(cfg);
+        let task_type = crate::trust::find_task_type_for_job(&ledger, &compact.job_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string());
+        let _ = crate::trust::append_feedback_with_reason(
+            &ledger,
+            &compact.job_id,
+            &task_type,
+            crate::trust::FeedbackVerdict::Accepted,
+            Some("applied by main agent"),
+            commit_sha.as_deref(),
+        );
+        let base_dir = if !cfg.base_dir.trim().is_empty() {
+            PathBuf::from(&cfg.base_dir)
+        } else {
+            PathBuf::from(&cfg.logs_dir)
+        };
+        let fixed_later_ids = crate::trust::detect_fixed_later(
+            &git_exe,
+            Path::new(&summary.project_dir),
+            &ledger,
+            cfg.improve.fixed_later_window_commits,
+            cfg.improve.fixed_later_window_days,
+        );
+        let _ = crate::improve::observe_watch_job(
+            cfg,
+            &base_dir,
+            true,
+            false,
+            !fixed_later_ids.is_empty(),
+        );
+        let _ = crate::improve::record_finished_job_for_trigger(cfg, &base_dir);
+    }
 
     Ok(json!({
         "applied": out.applied,

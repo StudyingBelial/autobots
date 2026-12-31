@@ -51,6 +51,117 @@ impl Default for TrustConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImproveConfig {
+    #[serde(default = "default_improve_min_cause_count")]
+    pub min_cause_count: usize,
+    #[serde(default = "default_improve_max_kept_changes")]
+    pub max_kept_changes: usize,
+    #[serde(default = "default_improve_max_consecutive_failures")]
+    pub max_consecutive_failures: usize,
+    #[serde(default = "default_improve_replay_repeats")]
+    pub replay_repeats: usize,
+    #[serde(default = "default_improve_replay_success_sample")]
+    pub replay_success_sample: usize,
+    #[serde(default = "default_improve_replay_holdout_sample")]
+    pub replay_holdout_sample: usize,
+    #[serde(default = "default_improve_token_budget")]
+    pub token_budget: u64,
+    #[serde(default = "default_improve_time_budget_secs")]
+    pub time_budget_secs: u64,
+    #[serde(default = "default_improve_fixed_later_commits")]
+    pub fixed_later_window_commits: usize,
+    #[serde(default = "default_improve_fixed_later_days")]
+    pub fixed_later_window_days: u64,
+    #[serde(default = "default_improve_watch_jobs")]
+    pub watch_jobs: usize,
+    #[serde(default = "default_improve_watch_drop_points")]
+    pub watch_drop_points: f64,
+    #[serde(default = "default_improve_trigger_after_jobs")]
+    pub trigger_after_jobs: usize,
+    #[serde(default)]
+    pub trigger_cmd: String,
+    #[serde(default)]
+    pub auto_trigger: bool,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default = "default_improve_context_budget_min")]
+    pub context_budget_min: usize,
+    #[serde(default = "default_improve_context_budget_max")]
+    pub context_budget_max: usize,
+}
+
+fn default_improve_min_cause_count() -> usize {
+    3
+}
+fn default_improve_max_kept_changes() -> usize {
+    3
+}
+fn default_improve_max_consecutive_failures() -> usize {
+    2
+}
+fn default_improve_replay_repeats() -> usize {
+    3
+}
+fn default_improve_replay_success_sample() -> usize {
+    2
+}
+fn default_improve_replay_holdout_sample() -> usize {
+    1
+}
+fn default_improve_token_budget() -> u64 {
+    200_000
+}
+fn default_improve_time_budget_secs() -> u64 {
+    1800
+}
+fn default_improve_fixed_later_commits() -> usize {
+    20
+}
+fn default_improve_fixed_later_days() -> u64 {
+    7
+}
+fn default_improve_watch_jobs() -> usize {
+    20
+}
+fn default_improve_watch_drop_points() -> f64 {
+    10.0
+}
+fn default_improve_trigger_after_jobs() -> usize {
+    20
+}
+fn default_improve_context_budget_min() -> usize {
+    2000
+}
+fn default_improve_context_budget_max() -> usize {
+    32000
+}
+
+impl Default for ImproveConfig {
+    fn default() -> Self {
+        Self {
+            min_cause_count: default_improve_min_cause_count(),
+            max_kept_changes: default_improve_max_kept_changes(),
+            max_consecutive_failures: default_improve_max_consecutive_failures(),
+            replay_repeats: default_improve_replay_repeats(),
+            replay_success_sample: default_improve_replay_success_sample(),
+            replay_holdout_sample: default_improve_replay_holdout_sample(),
+            token_budget: default_improve_token_budget(),
+            time_budget_secs: default_improve_time_budget_secs(),
+            fixed_later_window_commits: default_improve_fixed_later_commits(),
+            fixed_later_window_days: default_improve_fixed_later_days(),
+            watch_jobs: default_improve_watch_jobs(),
+            watch_drop_points: default_improve_watch_drop_points(),
+            trigger_after_jobs: default_improve_trigger_after_jobs(),
+            trigger_cmd: String::new(),
+            auto_trigger: false,
+            allowed_models: Vec::new(),
+            context_budget_min: default_improve_context_budget_min(),
+            context_budget_max: default_improve_context_budget_max(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_provider")]
@@ -109,6 +220,44 @@ pub struct Config {
     pub agent_profiles: BTreeMap<String, AgentProfile>,
     #[serde(default)]
     pub trust: TrustConfig,
+    #[serde(default)]
+    pub improve: ImproveConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            model_provider: default_provider(),
+            model_name: String::new(),
+            model_api: default_api(),
+            model_base_url: default_base_url(),
+            model_health_url: default_health_url(),
+            model_api_key: default_api_key(),
+            model_load_bat: String::new(),
+            model_unload_cmd: String::new(),
+            model_start_timeout: default_model_timeout(),
+            task_timeout_secs: default_task_timeout(),
+            max_retries: 0,
+            retry_stop_on: Vec::new(),
+            root_sandbox_dir: String::new(),
+            handoff_dir: String::new(),
+            handoff_include_patch: false,
+            base_branch: default_base_branch(),
+            dependency_mode: DependencyMode::Separate,
+            agents_dir: String::new(),
+            extra_agents_dirs: Vec::new(),
+            skills_dir: String::new(),
+            base_dir: String::new(),
+            jobs_dir: String::new(),
+            logs_dir: String::new(),
+            on_complete_cmd: String::new(),
+            webhook_url: String::new(),
+            notify_on_complete: false,
+            agent_profiles: default_agent_profiles(),
+            trust: TrustConfig::default(),
+            improve: ImproveConfig::default(),
+        }
+    }
 }
 
 fn default_provider() -> String {
@@ -867,6 +1016,7 @@ mod tests {
             notify_on_complete: false,
             agent_profiles: default_agent_profiles(),
             trust: TrustConfig::default(),
+            improve: ImproveConfig::default(),
         }
     }
 

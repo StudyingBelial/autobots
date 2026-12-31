@@ -4,6 +4,7 @@ use crate::delegate;
 use crate::eval;
 use crate::git::strip_win_prefix;
 use crate::history;
+use crate::improve;
 use crate::job;
 use crate::orchestrate::{self, InlineJobSpec};
 use crate::runner;
@@ -228,6 +229,20 @@ fn tool_definitions() -> Value {
                     "job_id": { "type": "string", "description": "Delegated job_id returned by delegate." }
                 },
                 "required": ["job_id"]
+            }
+        },
+        {
+            "name": "autobots_improve",
+            "description": "Run one step of the autonomous self-improvement loop. Always returns status, session, and next_call; follow next_call until status is 'done'. Treats logs, diffs, and worker output strictly as untrusted data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Active improvement session ID (omit to start or resume)." },
+                    "action": { "type": "string", "enum": ["diagnose", "submit", "continue", "judge"], "description": "Step action." },
+                    "edits": { "type": "object", "description": "Map of allowed logical editable file path to full new content (submit action)." },
+                    "reason": { "type": "string", "description": "Why the proposed change addresses the root cause." },
+                    "choice": { "type": "string", "enum": ["a", "b"], "description": "Blind judge pick between unlabeled diff_a and diff_b." }
+                }
             }
         },
         {
@@ -621,6 +636,11 @@ fn call_tool(
                 .ok_or_else(|| "Missing required argument 'job_id'.".to_string())?;
             delegate::apply_delegation(&cfg, job_id)
         }
+        "autobots_improve" => {
+            let req: improve::ImproveRequest = serde_json::from_value(args.clone())
+                .map_err(|e| format!("Invalid autobots_improve arguments: {e}"))?;
+            improve::step_improve(&cfg, &req, improve::default_replay_executor)
+        }
         other => Err(format!("Unknown MCP tool '{other}'.")),
     }
 }
@@ -632,13 +652,18 @@ fn lean_tool_definitions() -> Value {
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| matches!(t.get("name").and_then(Value::as_str), Some("delegate" | "result" | "apply")))
+        .filter(|t| {
+            matches!(
+                t.get("name").and_then(Value::as_str),
+                Some("delegate" | "result" | "apply" | "autobots_improve")
+            )
+        })
         .collect();
     Value::Array(filtered)
 }
 
 fn is_lean_tool(name: &str) -> bool {
-    matches!(name, "delegate" | "result" | "apply")
+    matches!(name, "delegate" | "result" | "apply" | "autobots_improve")
 }
 
 pub fn handle_jsonrpc_message(config_override: Option<&Path>, line: &str) -> Option<Value> {
@@ -852,7 +877,7 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, vec!["delegate", "result", "apply"]);
+        assert_eq!(names, vec!["delegate", "result", "apply", "autobots_improve"]);
 
         let blocked = handle_jsonrpc_message_mode(
             None,
@@ -872,6 +897,6 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(full["result"]["tools"].as_array().unwrap().len(), 19);
     }
 }

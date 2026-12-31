@@ -63,6 +63,10 @@ pub struct FeedbackLedgerEntry {
     pub job_id: String,
     pub task_type: String,
     pub verdict: FeedbackVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,14 +120,184 @@ pub fn append_feedback(
     task_type: &str,
     verdict: FeedbackVerdict,
 ) -> Result<LedgerEntry, String> {
+    append_feedback_with_reason(path, job_id, task_type, verdict, None, None)
+}
+
+pub fn append_feedback_with_reason(
+    path: &Path,
+    job_id: &str,
+    task_type: &str,
+    verdict: FeedbackVerdict,
+    reason: Option<&str>,
+    commit_sha: Option<&str>,
+) -> Result<LedgerEntry, String> {
+    let cleaned_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if verdict == FeedbackVerdict::Rejected && cleaned_reason.is_none() {
+        return Err("A non-empty reason is mandatory when verdict is 'rejected'.".to_string());
+    }
     let entry = LedgerEntry::Feedback(FeedbackLedgerEntry {
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         job_id: job_id.trim().to_string(),
         task_type: task_type.trim().to_string(),
         verdict,
+        reason: cleaned_reason,
+        commit_sha: commit_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     });
     append_entry(path, &entry)?;
     Ok(entry)
+}
+
+/// Inspect recent git commits in `project_dir` to detect if an applied job commit
+/// was reverted or its files were reworked within the configured window.
+/// Automatically records a `fixed_later` verdict in the ledger once per job.
+pub fn detect_fixed_later(
+    git_exe: &Path,
+    project_dir: &Path,
+    ledger_path: &Path,
+    window_commits: usize,
+    window_days: u64,
+) -> Vec<String> {
+    let entries = match load_entries(ledger_path) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut already_fixed = std::collections::BTreeSet::new();
+    let mut accepted_jobs: Vec<(String, String, String)> = Vec::new();
+    for entry in &entries {
+        if let LedgerEntry::Feedback(fb) = entry {
+            match fb.verdict {
+                FeedbackVerdict::FixedLater => {
+                    already_fixed.insert(fb.job_id.to_ascii_lowercase());
+                }
+                FeedbackVerdict::Accepted => {
+                    let sha = fb.commit_sha.clone().unwrap_or_default();
+                    accepted_jobs.push((fb.job_id.clone(), fb.task_type.clone(), sha));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let limit = window_commits.max(1).to_string();
+    let since_arg = format!("--since={} days ago", window_days.max(1));
+    let log = match crate::git::git_cmd(
+        git_exe,
+        project_dir,
+        &["log", &format!("-n{limit}"), &since_arg, "--pretty=format:%H%x1f%s%x1f%b%x1e"],
+    ) {
+        Ok(out) if out.success => out.stdout,
+        _ => return Vec::new(),
+    };
+
+    let commits: Vec<(&str, &str, &str)> = log
+        .split('\x1e')
+        .filter_map(|rec| {
+            let trimmed = rec.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut parts = trimmed.splitn(3, '\x1f');
+            let sha = parts.next()?.trim();
+            let subj = parts.next().unwrap_or("").trim();
+            let body = parts.next().unwrap_or("").trim();
+            Some((sha, subj, body))
+        })
+        .collect();
+
+    let mut newly_flagged = Vec::new();
+    for (job_id, task_type, commit_sha) in accepted_jobs {
+        if already_fixed.contains(&job_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let marker = format!("autobots: apply {job_id}");
+        let applied_idx = commits.iter().position(|(sha, subj, _)| {
+            (!commit_sha.is_empty() && sha.starts_with(&commit_sha))
+                || subj.to_ascii_lowercase().contains(&marker.to_ascii_lowercase())
+        });
+        let Some(idx) = applied_idx else {
+            continue;
+        };
+        let (applied_sha, _, _) = commits[idx];
+        let applied_files: std::collections::BTreeSet<String> = crate::git::git_cmd(
+            git_exe,
+            project_dir,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", applied_sha],
+        )
+        .ok()
+        .filter(|o| o.success)
+        .map(|o| {
+            o.stdout
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+        // Commits newer than `applied_idx` are indices `0..idx`.
+        let mut reason: Option<String> = None;
+        for (later_sha, later_subj, later_body) in &commits[..idx] {
+            let combined = format!("{later_subj} {later_body}").to_ascii_lowercase();
+            let short_applied = &applied_sha[..applied_sha.len().min(8)];
+            if combined.contains("revert")
+                && (combined.contains(&job_id.to_ascii_lowercase())
+                    || combined.contains(&short_applied.to_ascii_lowercase()))
+            {
+                reason = Some(format!("reverted by commit {}", &later_sha[..later_sha.len().min(8)]));
+                break;
+            }
+            if !applied_files.is_empty() && (combined.contains("fix") || combined.contains("rework")) {
+                let later_files: std::collections::BTreeSet<String> = crate::git::git_cmd(
+                    git_exe,
+                    project_dir,
+                    &["diff-tree", "--no-commit-id", "--name-only", "-r", later_sha],
+                )
+                .ok()
+                .filter(|o| o.success)
+                .map(|o| {
+                    o.stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+                let overlap: Vec<String> = applied_files.intersection(&later_files).cloned().collect();
+                if !overlap.is_empty() {
+                    reason = Some(format!(
+                        "reworked in commit {} ({})",
+                        &later_sha[..later_sha.len().min(8)],
+                        overlap.join(", ")
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some(r) = reason {
+            let _ = append_feedback_with_reason(
+                ledger_path,
+                &job_id,
+                &task_type,
+                FeedbackVerdict::FixedLater,
+                Some(&r),
+                Some(applied_sha),
+            );
+            already_fixed.insert(job_id.to_ascii_lowercase());
+            newly_flagged.push(job_id);
+        }
+    }
+
+    newly_flagged
 }
 
 pub fn load_entries(path: &Path) -> Result<Vec<LedgerEntry>, String> {
@@ -353,6 +527,8 @@ mod tests {
             job_id: "j__run-1".to_string(),
             task_type: task_type.to_string(),
             verdict,
+            reason: None,
+            commit_sha: None,
         })
     }
 

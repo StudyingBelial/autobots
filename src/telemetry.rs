@@ -525,6 +525,276 @@ pub fn format_tokens_compact(tokens: u64) -> String {
     }
 }
 
+// --- section 1 full job telemetry & refusal records ---
+
+pub fn fingerprint_bytes(label: &str, bytes: &[u8]) -> String {
+    let mut hash = FNV_OFFSET;
+    fnv1a_update(&mut hash, label.as_bytes());
+    fnv1a_update(&mut hash, b"\0");
+    fnv1a_update(&mut hash, bytes);
+    format!("fnv1a:{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
+pub fn fingerprint_str(label: &str, text: &str) -> String {
+    fingerprint_bytes(label, text.as_bytes())
+}
+
+pub fn fingerprint_files(tag: &str, paths: &[PathBuf]) -> String {
+    let mut sorted: Vec<&PathBuf> = paths.iter().collect();
+    sorted.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    let mut hash = FNV_OFFSET;
+    let mut count = 0usize;
+    for p in sorted {
+        if let Ok(bytes) = fs::read(p) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            fnv1a_update(&mut hash, tag.as_bytes());
+            fnv1a_update(&mut hash, b":");
+            fnv1a_update(&mut hash, name.as_bytes());
+            fnv1a_update(&mut hash, b"\0");
+            fnv1a_update(&mut hash, &bytes);
+            fnv1a_update(&mut hash, b"\0");
+            count += 1;
+        }
+    }
+    if count == 0 {
+        "none".to_string()
+    } else {
+        format!("fnv1a:{:012x}", hash & 0x0000_ffff_ffff_ffff)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionSnapshot {
+    #[serde(default)]
+    pub agent_prompt: String,
+    #[serde(default)]
+    pub skills: String,
+    #[serde(default)]
+    pub conventions: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub settings: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AttemptTelemetryRecord {
+    pub attempt: u32,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub checks_passed: Vec<String>,
+    #[serde(default)]
+    pub checks_failed: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub worker_status: String,
+    #[serde(default)]
+    pub security: String,
+    #[serde(default)]
+    pub test_result: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct JobTelemetryRecord {
+    pub job_id: String,
+    pub task_name: String,
+    pub task_type: String,
+    #[serde(default)]
+    pub base_commit: String,
+    #[serde(default)]
+    pub project_dir: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_card: Option<crate::task_card::TaskCard>,
+    #[serde(default)]
+    pub acceptance_files: Vec<String>,
+    #[serde(default)]
+    pub context_packet: String,
+    #[serde(default)]
+    pub versions: VersionSnapshot,
+    #[serde(default)]
+    pub attempts: Vec<AttemptTelemetryRecord>,
+    #[serde(default)]
+    pub overall_status: String,
+    #[serde(default)]
+    pub security: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusalRecord {
+    pub timestamp: String,
+    #[serde(default)]
+    pub task_type: String,
+    pub reason: String,
+    #[serde(default)]
+    pub card: Value,
+}
+
+pub fn normalize_failure_cause(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "unknown_failure".to_string();
+    }
+    if lower.contains("unsecure") || lower.contains("protected path") || lower.contains("out of bounds") || lower.contains("out-of-bounds") {
+        return "security_violation".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "timeout".to_string();
+    }
+    if lower.contains("missing status") || lower.contains("no status") {
+        return "missing_status".to_string();
+    }
+    if lower.contains("zero test") || lower.contains("0 tests") || lower.contains("no tests ran") {
+        return "zero_tests".to_string();
+    }
+    if lower.contains("missing case") || lower.contains("required test case") {
+        return "missing_test_case".to_string();
+    }
+    if lower.contains("public api") {
+        return "public_api_change".to_string();
+    }
+    if lower.contains("new file") {
+        return "disallowed_new_file".to_string();
+    }
+    if lower.contains("new depend") {
+        return "disallowed_new_dependency".to_string();
+    }
+    if lower.contains("test failed") || lower.contains("exit 1") || lower.contains("assertion") || lower.contains("test_failed") {
+        return "acceptance_test_failed".to_string();
+    }
+    if lower.contains("blocked") {
+        return "worker_blocked".to_string();
+    }
+    if lower.contains("process") || lower.contains("exit code") {
+        return "worker_process_error".to_string();
+    }
+    let slug: String = lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let compact: Vec<&str> = slug.split('_').filter(|s| !s.is_empty()).take(5).collect();
+    if compact.is_empty() {
+        "unknown_failure".to_string()
+    } else {
+        compact.join("_")
+    }
+}
+
+pub fn write_job_telemetry(run_log_dir: &Path, record: &JobTelemetryRecord) -> Result<PathBuf, String> {
+    fs::create_dir_all(run_log_dir)
+        .map_err(|e| format!("Failed to create telemetry dir {}: {e}", run_log_dir.display()))?;
+    let path = run_log_dir.join("telemetry.json");
+    let content = serde_json::to_string_pretty(record)
+        .map_err(|e| format!("Failed to serialize JobTelemetryRecord: {e}"))?;
+    fs::write(&path, format!("{content}\n"))
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+pub fn load_job_telemetry(path: &Path) -> Result<JobTelemetryRecord, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JobTelemetryRecord in {}: {e}", path.display()))
+}
+
+fn walk_for_telemetry(dir: &Path, depth: usize, out: &mut Vec<JobTelemetryRecord>) {
+    if depth > 6 {
+        return;
+    }
+    let path = dir.join("telemetry.json");
+    if path.is_file() {
+        if let Ok(rec) = load_job_telemetry(&path) {
+            out.push(rec);
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "worktrees" | "tasks" | "stages" | "hand off") {
+                continue;
+            }
+            walk_for_telemetry(&p, depth + 1, out);
+        }
+    }
+}
+
+pub fn collect_job_telemetry(logs_root: &Path) -> Vec<JobTelemetryRecord> {
+    let mut out = Vec::new();
+    if logs_root.is_dir() {
+        walk_for_telemetry(logs_root, 0, &mut out);
+    }
+    out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.job_id.cmp(&a.job_id)));
+    out
+}
+
+pub fn refusals_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("refusals.jsonl")
+}
+
+pub fn record_refusal(
+    base_dir: &Path,
+    card: &Value,
+    reason: &str,
+) -> Result<RefusalRecord, String> {
+    let task_type = card
+        .get("task_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rec = RefusalRecord {
+        timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        task_type,
+        reason: reason.trim().to_string(),
+        card: card.clone(),
+    };
+    fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Failed to create base dir {}: {e}", base_dir.display()))?;
+    let path = refusals_path(base_dir);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    use std::io::Write;
+    let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[allow(dead_code)]
+pub fn load_refusals(base_dir: &Path) -> Vec<RefusalRecord> {
+    let path = refusals_path(base_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<RefusalRecord>(l).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

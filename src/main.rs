@@ -9,11 +9,13 @@ mod gate;
 mod git;
 mod handoff;
 mod history;
+mod improve;
 mod job;
 mod mcp;
 mod orchestrate;
 mod policy;
 mod redact;
+mod replay;
 mod runner;
 mod sandbox;
 mod setup;
@@ -21,6 +23,7 @@ mod shell;
 mod task_card;
 mod telemetry;
 mod trust;
+mod versions;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -228,6 +231,8 @@ enum Commands {
         job_id: String,
         #[arg(value_name = "VERDICT")]
         verdict: String,
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1058,6 +1063,7 @@ fn handle_feedback_cli(
     config_override: Option<&std::path::Path>,
     job_id: &str,
     verdict_raw: &str,
+    reason: Option<&str>,
     json: bool,
 ) -> Result<(), String> {
     let verdict = trust::FeedbackVerdict::parse(verdict_raw)?;
@@ -1066,7 +1072,14 @@ fn handle_feedback_cli(
     let ledger = trust::ledger_path(&cfg);
     let task_type = trust::find_task_type_for_job(&ledger, job_id)?
         .ok_or_else(|| format!("Job '{job_id}' not found in trust ledger ({}).", ledger.display()))?;
-    let entry = trust::append_feedback(&ledger, job_id, &task_type, verdict)?;
+    let entry = trust::append_feedback_with_reason(
+        &ledger,
+        job_id,
+        &task_type,
+        verdict,
+        reason,
+        None,
+    )?;
     if json {
         println!("{}", serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?);
     } else {
@@ -1236,8 +1249,9 @@ fn main() -> ExitCode {
         Some(Commands::Feedback {
             job_id,
             verdict,
+            reason,
             json,
-        }) => match handle_feedback_cli(cli.config.as_deref(), &job_id, &verdict, json) {
+        }) => match handle_feedback_cli(cli.config.as_deref(), &job_id, &verdict, reason.as_deref(), json) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => emit_json_or_stderr(&err, json),
         },

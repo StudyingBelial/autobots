@@ -216,9 +216,11 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .map(|c| c.notify_on_complete)
             .unwrap_or(false),
         agent_profiles: existing
-            .map(|c| c.agent_profiles)
+            .as_ref()
+            .map(|c| c.agent_profiles.clone())
             .unwrap_or_else(default_agent_profiles),
         trust: crate::config::TrustConfig::default(),
+        improve: existing.map(|c| c.improve).unwrap_or_default(),
     };
 
     if !extra_agent_input.trim().is_empty() {

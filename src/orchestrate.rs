@@ -2141,6 +2141,7 @@ mod tests {
             notify_on_complete: false,
             agent_profiles: crate::config::default_agent_profiles(),
             trust: crate::config::TrustConfig::default(),
+            improve: crate::config::ImproveConfig::default(),
         };
         cfg.base_branch = "main".to_string();
 

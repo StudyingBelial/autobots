@@ -2669,6 +2669,149 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             task_telemetry.duration_secs = task_duration_ms / 1000;
             task_telemetry.ensure_totals();
 
+            let base_dir_for_meta = if !cfg.base_dir.trim().is_empty() {
+                PathBuf::from(&cfg.base_dir)
+            } else {
+                PathBuf::from(&cfg.logs_dir)
+            };
+            let base_commit = git::git_cmd(&tc.git, &wt_dir, &["rev-parse", &base_ref])
+                .ok()
+                .filter(|o| o.success)
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_default();
+            let acceptance_files = task_card_opt
+                .map(|c| gate::effective_test_files(&c.accept))
+                .unwrap_or_default();
+            let conv_dir = base_dir_for_meta.join("conventions");
+            let conv_files: Vec<PathBuf> = std::fs::read_dir(&conv_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            let versions_snap = telemetry::VersionSnapshot {
+                agent_prompt: task_prompt_version.clone(),
+                skills: telemetry::fingerprint_files("skill", &task_agent.skill_paths),
+                conventions: telemetry::fingerprint_files("conv", &conv_files),
+                model: task_model.clone(),
+                settings: telemetry::fingerprint_str(
+                    "settings",
+                    &format!("timeout={};retries={}", cfg.task_timeout_secs, cfg.max_retries),
+                ),
+                store_version: {
+                    let m = crate::versions::load_manifest(&base_dir_for_meta);
+                    (m.current_version > 0).then_some(m.current_version)
+                },
+            };
+            let attempts_records: Vec<telemetry::AttemptTelemetryRecord> = attempt_history
+                .iter()
+                .map(|ah| {
+                    let mut checks_passed = Vec::new();
+                    let mut checks_failed = Vec::new();
+                    if ah.process_ok {
+                        checks_passed.push("process".to_string());
+                    } else {
+                        checks_failed.push("process".to_string());
+                    }
+                    if ah.security.eq_ignore_ascii_case("SECURE") {
+                        checks_passed.push("security".to_string());
+                    } else {
+                        checks_failed.push("security".to_string());
+                    }
+                    if ah.worker_status.eq_ignore_ascii_case("PASS") {
+                        checks_passed.push("worker_status".to_string());
+                    } else {
+                        checks_failed.push("worker_status".to_string());
+                    }
+                    if ah.test_result.starts_with("exit 0 ")
+                        || ah.test_result.eq_ignore_ascii_case("skipped")
+                    {
+                        checks_passed.push("acceptance_test".to_string());
+                    } else {
+                        checks_failed.push("acceptance_test".to_string());
+                    }
+                    telemetry::AttemptTelemetryRecord {
+                        attempt: ah.attempt,
+                        diff: if ah.attempt == attempts_done {
+                            diff_patch.clone()
+                        } else {
+                            String::new()
+                        },
+                        checks_passed,
+                        checks_failed,
+                        errors: ah.failure_reasons.clone(),
+                        tokens: ah.telemetry.total_tokens,
+                        tool_calls: ah.telemetry.tool_calls,
+                        duration_ms: ah.duration_ms,
+                        worker_status: ah.worker_status.clone(),
+                        security: ah.security.clone(),
+                        test_result: ah.test_result.clone(),
+                    }
+                })
+                .collect();
+            let outcome_str = last_delegation_outcome
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_else(|| {
+                    if last_audit.secure
+                        && process_ok
+                        && last_audit.worker_status.eq_ignore_ascii_case("PASS")
+                    {
+                        "PASSED".to_string()
+                    } else {
+                        "RETURNED".to_string()
+                    }
+                });
+            let cause = if outcome_str == "PASSED" {
+                None
+            } else {
+                let raw_reason = stopped_reason
+                    .clone()
+                    .or_else(|| last_delegation_reasons.first().cloned())
+                    .or_else(|| {
+                        if !last_audit.secure {
+                            Some("UNSECURE".to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| last_audit.worker_status.clone());
+                Some(telemetry::normalize_failure_cause(&raw_reason))
+            };
+            let _ = telemetry::write_job_telemetry(
+                &run_log_dir,
+                &telemetry::JobTelemetryRecord {
+                    job_id: history::make_job_id(&loaded.name, run_number),
+                    task_name: task.name.clone(),
+                    task_type: task_card_opt
+                        .map(|c| c.task_type.clone())
+                        .unwrap_or_else(|| "general".to_string()),
+                    base_commit,
+                    project_dir: loaded.project_dir.to_string_lossy().to_string(),
+                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    task_card: task_card_opt.cloned(),
+                    acceptance_files,
+                    context_packet: String::new(),
+                    versions: versions_snap,
+                    attempts: attempts_records,
+                    overall_status: if outcome_str == "PASSED" {
+                        "PASS".to_string()
+                    } else if !last_audit.secure {
+                        "UNSECURE".to_string()
+                    } else {
+                        "FAIL".to_string()
+                    },
+                    security: if last_audit.secure {
+                        "SECURE".to_string()
+                    } else {
+                        "UNSECURE".to_string()
+                    },
+                    outcome: outcome_str,
+                    cause,
+                },
+            );
+
             if let (Some(card), Some(outcome), Some(ref receipt)) =
                 (task_card_opt, last_delegation_outcome, &delegation_receipt)
             {
