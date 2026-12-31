@@ -2142,6 +2142,7 @@ mod tests {
             agent_profiles: crate::config::default_agent_profiles(),
             trust: crate::config::TrustConfig::default(),
             improve: crate::config::ImproveConfig::default(),
+            model_prices: std::collections::BTreeMap::new(),
         };
         cfg.base_branch = "main".to_string();
 

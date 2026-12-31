@@ -1,5 +1,6 @@
+use crate::config::ModelPrice;
 use crate::history::{RunSummary, TaskSummary};
-use crate::telemetry;
+use crate::telemetry::{self, FrontierMetricEvent, FrontierMetricKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -104,6 +105,36 @@ pub struct GroupStats {
     pub avg_duration_secs: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrontierMetricsSummary {
+    pub total_events: usize,
+    pub delegation_calls: u64,
+    pub delegations_started: usize,
+    pub delegations_refused_or_failed: usize,
+    pub accepted_changes: usize,
+    pub accepted_changes_source: String,
+    pub total_card_chars_est: usize,
+    pub total_response_chars_est: usize,
+    pub total_receipt_chars_est: usize,
+    pub total_chars_est: usize,
+    pub total_worker_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_worker_cost_usd: Option<f64>,
+    pub takeover_calls: u64,
+    pub takeover_chars_est: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_per_accepted_change_est: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls_per_accepted_change: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_tokens_per_accepted_change: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_accepted_change_usd: Option<f64>,
+    pub estimate_note: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
     pub group_by: String,
@@ -112,6 +143,8 @@ pub struct EvalReport {
     pub include_reused: bool,
     pub overall: GroupStats,
     pub groups: Vec<GroupStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier: Option<FrontierMetricsSummary>,
 }
 
 #[derive(Debug, Default)]
@@ -385,7 +418,227 @@ pub fn compute_eval_report(runs: &[RunSummary], filter: &EvalFilter) -> EvalRepo
         include_reused: filter.include_reused,
         overall: overall.finish(),
         groups: finished_groups,
+        frontier: None,
     }
+}
+
+fn estimate_price_from_map(
+    prices: &BTreeMap<String, ModelPrice>,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Option<f64> {
+    let target = model.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let price = prices
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .map(|(_, v)| v)?;
+    Some(
+        (input_tokens as f64 / 1_000_000.0) * price.input_per_1m_usd
+            + (output_tokens as f64 / 1_000_000.0) * price.output_per_1m_usd,
+    )
+}
+
+pub fn compute_frontier_summary(
+    events: &[FrontierMetricEvent],
+    prices: &BTreeMap<String, ModelPrice>,
+    passed_tasks_fallback: usize,
+) -> FrontierMetricsSummary {
+    let mut delegation_calls: u64 = 0;
+    let mut delegations_started: usize = 0;
+    let mut refused_or_failed: usize = 0;
+    let mut applied_jobs: BTreeSet<String> = BTreeSet::new();
+    let mut saw_apply_event = false;
+    let mut card_chars: usize = 0;
+    let mut response_chars: usize = 0;
+    let mut receipt_chars: usize = 0;
+    let mut worker_tokens_by_job: BTreeMap<String, u64> = BTreeMap::new();
+    let mut worker_cost_by_job: BTreeMap<String, f64> = BTreeMap::new();
+    let mut anonymous_worker_tokens: u64 = 0;
+    let mut anonymous_worker_cost: Option<f64> = None;
+    let mut takeover_calls: u64 = 0;
+    let mut takeover_chars: usize = 0;
+    let mut takeover_cost: Option<f64> = None;
+    let mut failed_job_ids: BTreeSet<String> = BTreeSet::new();
+
+    for ev in events {
+        let ev_cost = ev.estimated_cost_usd.or_else(|| {
+            estimate_price_from_map(
+                prices,
+                &ev.model,
+                ev.worker_input_tokens,
+                ev.worker_output_tokens,
+            )
+        });
+        match ev.kind {
+            FrontierMetricKind::Delegate => {
+                delegation_calls = delegation_calls.saturating_add(ev.calls);
+                delegations_started += 1;
+                card_chars = card_chars.saturating_add(ev.card_chars_est);
+                response_chars = response_chars.saturating_add(ev.response_chars_est);
+                receipt_chars = receipt_chars.saturating_add(ev.receipt_chars_est);
+                if !ev.accepted {
+                    refused_or_failed += 1;
+                }
+            }
+            FrontierMetricKind::Result => {
+                delegation_calls = delegation_calls.saturating_add(ev.calls);
+                response_chars = response_chars.saturating_add(ev.response_chars_est);
+                receipt_chars = receipt_chars.saturating_add(ev.receipt_chars_est);
+                if let Some(ref outcome) = ev.outcome {
+                    if matches!(outcome.as_str(), "RETURNED" | "NEEDS_DECISION") {
+                        if let Some(ref jid) = ev.job_id {
+                            failed_job_ids.insert(jid.to_ascii_lowercase());
+                        } else {
+                            refused_or_failed += 1;
+                        }
+                    }
+                }
+            }
+            FrontierMetricKind::Apply => {
+                saw_apply_event = true;
+                delegation_calls = delegation_calls.saturating_add(ev.calls);
+                response_chars = response_chars.saturating_add(ev.response_chars_est);
+                if ev.accepted {
+                    if let Some(ref jid) = ev.job_id {
+                        applied_jobs.insert(jid.to_ascii_lowercase());
+                    }
+                }
+            }
+            FrontierMetricKind::Takeover => {
+                takeover_calls = takeover_calls.saturating_add(ev.calls);
+                takeover_chars = takeover_chars
+                    .saturating_add(ev.card_chars_est)
+                    .saturating_add(ev.response_chars_est)
+                    .saturating_add(ev.receipt_chars_est);
+                if let Some(c) = ev_cost {
+                    *takeover_cost.get_or_insert(0.0) += c;
+                }
+            }
+        }
+
+        if ev.kind != FrontierMetricKind::Takeover && ev.worker_tokens > 0 {
+            if let Some(ref jid) = ev.job_id {
+                let key = jid.to_ascii_lowercase();
+                let entry = worker_tokens_by_job.entry(key).or_insert(0);
+                *entry = (*entry).max(ev.worker_tokens);
+            } else {
+                anonymous_worker_tokens = anonymous_worker_tokens.saturating_add(ev.worker_tokens);
+            }
+        }
+        if ev.kind != FrontierMetricKind::Takeover {
+            if let Some(c) = ev_cost {
+                if let Some(ref jid) = ev.job_id {
+                    let key = jid.to_ascii_lowercase();
+                    let entry = worker_cost_by_job.entry(key).or_insert(0.0);
+                    if c > *entry {
+                        *entry = c;
+                    }
+                } else {
+                    *anonymous_worker_cost.get_or_insert(0.0) += c;
+                }
+            }
+        }
+    }
+
+    refused_or_failed += failed_job_ids.len();
+
+    let total_worker_tokens = worker_tokens_by_job.values().copied().sum::<u64>()
+        .saturating_add(anonymous_worker_tokens);
+    let total_worker_cost_usd = if !worker_cost_by_job.is_empty() || anonymous_worker_cost.is_some() {
+        Some(worker_cost_by_job.values().sum::<f64>() + anonymous_worker_cost.unwrap_or(0.0))
+    } else {
+        None
+    };
+
+    let (accepted_changes, accepted_changes_source) = if saw_apply_event || !applied_jobs.is_empty() {
+        (applied_jobs.len(), "applied".to_string())
+    } else {
+        (passed_tasks_fallback, "passed_tasks".to_string())
+    };
+
+    let total_chars_est = card_chars
+        .saturating_add(response_chars)
+        .saturating_add(receipt_chars);
+    let all_chars_est = total_chars_est.saturating_add(takeover_chars);
+    let all_calls = delegation_calls.saturating_add(takeover_calls);
+    let all_cost = match (total_worker_cost_usd, takeover_cost) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let denom = (accepted_changes > 0).then_some(accepted_changes as f64);
+
+    FrontierMetricsSummary {
+        total_events: events.len(),
+        delegation_calls,
+        delegations_started,
+        delegations_refused_or_failed: refused_or_failed,
+        accepted_changes,
+        accepted_changes_source,
+        total_card_chars_est: card_chars,
+        total_response_chars_est: response_chars,
+        total_receipt_chars_est: receipt_chars,
+        total_chars_est,
+        total_worker_tokens,
+        total_worker_cost_usd,
+        takeover_calls,
+        takeover_chars_est: takeover_chars,
+        takeover_cost_usd: takeover_cost,
+        chars_per_accepted_change_est: denom.map(|d| all_chars_est as f64 / d),
+        calls_per_accepted_change: denom.map(|d| all_calls as f64 / d),
+        worker_tokens_per_accepted_change: denom.map(|d| total_worker_tokens as f64 / d),
+        cost_per_accepted_change_usd: denom.and_then(|d| all_cost.map(|c| c / d)),
+        estimate_note: "Character counts are estimates (not exact tokenizer tokens). Add frontier takeover usage as kind='takeover' rows in frontier_metrics.jsonl (see docs/frontier_accounting.md).".to_string(),
+    }
+}
+
+pub fn compute_eval_report_with_frontier(
+    runs: &[RunSummary],
+    filter: &EvalFilter,
+    events: &[FrontierMetricEvent],
+    prices: &BTreeMap<String, ModelPrice>,
+) -> EvalReport {
+    let mut report = compute_eval_report(runs, filter);
+    // Include fallback worker cost from RunSummary when events don't carry cost.
+    let mut summary = compute_frontier_summary(events, prices, report.overall.tasks_passed);
+    if summary.total_worker_cost_usd.is_none() && !prices.is_empty() {
+        let mut run_cost = 0.0;
+        let mut saw_any = false;
+        for run in runs {
+            for t in &run.tasks {
+                if t.reused && !filter.include_reused {
+                    continue;
+                }
+                if let Some(c) = t.telemetry.cost_usd.or_else(|| {
+                    estimate_price_from_map(
+                        prices,
+                        task_model(run, t),
+                        t.telemetry.input_tokens,
+                        t.telemetry.output_tokens,
+                    )
+                }) {
+                    run_cost += c;
+                    saw_any = true;
+                }
+            }
+        }
+        if saw_any {
+            summary.total_worker_cost_usd = Some(run_cost);
+            if summary.accepted_changes > 0 {
+                let total_cost = run_cost + summary.takeover_cost_usd.unwrap_or(0.0);
+                summary.cost_per_accepted_change_usd =
+                    Some(total_cost / summary.accepted_changes as f64);
+            }
+        }
+    }
+    report.frontier = Some(summary);
+    report
 }
 
 // --- compare ---
@@ -684,6 +937,44 @@ pub fn print_eval_report(report: &EvalReport) {
             format!("{:.1}s", g.avg_duration_secs)
         );
     }
+
+    if let Some(ref f) = report.frontier {
+        println!("\n--- Frontier Delegation Cost (est. chars; includes failed/refused/takeover) ---");
+        println!(
+            "Calls: {} delegation + {} takeover | Delegations: {} started, {} refused/failed | Accepted: {} ({})",
+            f.delegation_calls,
+            f.takeover_calls,
+            f.delegations_started,
+            f.delegations_refused_or_failed,
+            f.accepted_changes,
+            f.accepted_changes_source
+        );
+        println!(
+            "Size (est. chars): {} total (card {}, response {}, receipt {}, takeover {}) | Worker tokens: {}",
+            f.total_chars_est + f.takeover_chars_est,
+            f.total_card_chars_est,
+            f.total_response_chars_est,
+            f.total_receipt_chars_est,
+            f.takeover_chars_est,
+            telemetry::format_tokens_compact(f.total_worker_tokens)
+        );
+        let per_acc_chars = f
+            .chars_per_accepted_change_est
+            .map(|v| format!("{v:.0} est. chars"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let per_acc_calls = f
+            .calls_per_accepted_change
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let per_acc_cost = f
+            .cost_per_accepted_change_usd
+            .map(|v| format!("${v:.4}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        println!(
+            "Per accepted change: {per_acc_chars} | {per_acc_calls} calls | {per_acc_cost}"
+        );
+        println!("Note: {}", f.estimate_note);
+    }
 }
 
 fn fmt_metric_value(metric: &str, v: f64) -> String {
@@ -934,5 +1225,163 @@ mod tests {
         assert_eq!(coh.mode, "cohorts");
         assert_eq!(coh.stats_a.tasks_passed, 0);
         assert_eq!(coh.stats_b.tasks_passed, 1);
+    }
+
+    #[test]
+    fn frontier_summary_counts_failed_refused_and_takeover_per_accepted_change() {
+        let mut prices = BTreeMap::new();
+        prices.insert(
+            "local-coder".to_string(),
+            ModelPrice {
+                input_per_1m_usd: 1.0,
+                output_per_1m_usd: 2.0,
+            },
+        );
+        prices.insert(
+            "frontier".to_string(),
+            ModelPrice {
+                input_per_1m_usd: 3.0,
+                output_per_1m_usd: 15.0,
+            },
+        );
+
+        let events = vec![
+            // Refused delegation (no job_id)
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:00:00".to_string(),
+                kind: FrontierMetricKind::Delegate,
+                job_id: None,
+                task_type: "lint_fix".to_string(),
+                model: "local-coder".to_string(),
+                accepted: false,
+                outcome: Some("REFUSED".to_string()),
+                calls: 1,
+                card_chars_est: 200,
+                response_chars_est: 100,
+                receipt_chars_est: 0,
+                worker_tokens: 0,
+                worker_input_tokens: 0,
+                worker_output_tokens: 0,
+                estimated_cost_usd: None,
+                chars_is_estimate: true,
+                note: None,
+            },
+            // Accepted delegation that passed and was applied
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:01:00".to_string(),
+                kind: FrontierMetricKind::Delegate,
+                job_id: Some("j__run-1".to_string()),
+                task_type: "lint_fix".to_string(),
+                model: "local-coder".to_string(),
+                accepted: true,
+                outcome: Some("ACCEPTED".to_string()),
+                calls: 1,
+                card_chars_est: 300,
+                response_chars_est: 120,
+                receipt_chars_est: 0,
+                worker_tokens: 0,
+                worker_input_tokens: 0,
+                worker_output_tokens: 0,
+                estimated_cost_usd: None,
+                chars_is_estimate: true,
+                note: None,
+            },
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:02:00".to_string(),
+                kind: FrontierMetricKind::Result,
+                job_id: Some("j__run-1".to_string()),
+                task_type: "lint_fix".to_string(),
+                model: "local-coder".to_string(),
+                accepted: true,
+                outcome: Some("PASSED".to_string()),
+                calls: 1,
+                card_chars_est: 0,
+                response_chars_est: 150,
+                receipt_chars_est: 80,
+                worker_tokens: 1_500_000,
+                worker_input_tokens: 1_000_000,
+                worker_output_tokens: 500_000,
+                estimated_cost_usd: None, // estimated from prices: 1.0 + 1.0 = 2.0
+                chars_is_estimate: true,
+                note: None,
+            },
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:03:00".to_string(),
+                kind: FrontierMetricKind::Apply,
+                job_id: Some("j__run-1".to_string()),
+                task_type: "lint_fix".to_string(),
+                model: "local-coder".to_string(),
+                accepted: true,
+                outcome: Some("APPLIED".to_string()),
+                calls: 1,
+                card_chars_est: 0,
+                response_chars_est: 90,
+                receipt_chars_est: 0,
+                worker_tokens: 0,
+                worker_input_tokens: 0,
+                worker_output_tokens: 0,
+                estimated_cost_usd: None,
+                chars_is_estimate: true,
+                note: None,
+            },
+            // Failed delegation that required takeover
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:04:00".to_string(),
+                kind: FrontierMetricKind::Result,
+                job_id: Some("j__run-2".to_string()),
+                task_type: "pattern_edit".to_string(),
+                model: "local-coder".to_string(),
+                accepted: false,
+                outcome: Some("RETURNED".to_string()),
+                calls: 1,
+                card_chars_est: 0,
+                response_chars_est: 200,
+                receipt_chars_est: 160,
+                worker_tokens: 500_000,
+                worker_input_tokens: 400_000,
+                worker_output_tokens: 100_000,
+                estimated_cost_usd: None, // 0.4 + 0.2 = 0.6
+                chars_is_estimate: true,
+                note: None,
+            },
+            FrontierMetricEvent {
+                timestamp: "2026-12-31 10:05:00".to_string(),
+                kind: FrontierMetricKind::Takeover,
+                job_id: Some("j__run-2".to_string()),
+                task_type: "pattern_edit".to_string(),
+                model: "frontier".to_string(),
+                accepted: false,
+                outcome: Some("TAKEN_OVER".to_string()),
+                calls: 2,
+                card_chars_est: 0,
+                response_chars_est: 1000,
+                receipt_chars_est: 0,
+                worker_tokens: 0,
+                worker_input_tokens: 1_000_000,
+                worker_output_tokens: 0,
+                estimated_cost_usd: None, // 3.0
+                chars_is_estimate: true,
+                note: None,
+            },
+        ];
+
+        let summary = compute_frontier_summary(&events, &prices, 0);
+        assert_eq!(summary.delegation_calls, 5);
+        assert_eq!(summary.takeover_calls, 2);
+        assert_eq!(summary.delegations_started, 2);
+        assert_eq!(summary.delegations_refused_or_failed, 2); // 1 refused + 1 RETURNED
+        assert_eq!(summary.accepted_changes, 1);
+        assert_eq!(summary.accepted_changes_source, "applied");
+        assert_eq!(summary.total_card_chars_est, 500);
+        assert_eq!(summary.total_response_chars_est, 660);
+        assert_eq!(summary.total_receipt_chars_est, 240);
+        assert_eq!(summary.takeover_chars_est, 1000);
+        assert_eq!(summary.chars_per_accepted_change_est, Some(2400.0));
+        assert_eq!(summary.calls_per_accepted_change, Some(7.0));
+        assert_eq!(summary.total_worker_tokens, 2_000_000);
+        assert!((summary.total_worker_cost_usd.unwrap() - 2.6).abs() < 1e-6);
+        assert!((summary.takeover_cost_usd.unwrap() - 3.0).abs() < 1e-6);
+        assert!((summary.cost_per_accepted_change_usd.unwrap() - 5.6).abs() < 1e-6);
+        assert!(summary.estimate_note.contains("estimates"));
     }
 }

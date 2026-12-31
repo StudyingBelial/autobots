@@ -162,6 +162,14 @@ impl Default for ImproveConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ModelPrice {
+    #[serde(default)]
+    pub input_per_1m_usd: f64,
+    #[serde(default)]
+    pub output_per_1m_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_provider")]
@@ -222,6 +230,32 @@ pub struct Config {
     pub trust: TrustConfig,
     #[serde(default)]
     pub improve: ImproveConfig,
+    #[serde(default)]
+    pub model_prices: BTreeMap<String, ModelPrice>,
+}
+
+impl Config {
+    /// Estimate worker cost in USD from configured per-1M token pricing for `model`.
+    /// Returns `None` if no matching model price is configured.
+    pub fn estimate_model_cost_usd(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<f64> {
+        let target = model.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let price = self
+            .model_prices
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+            .map(|(_, v)| v)?;
+        let cost = (input_tokens as f64 / 1_000_000.0) * price.input_per_1m_usd
+            + (output_tokens as f64 / 1_000_000.0) * price.output_per_1m_usd;
+        Some(cost)
+    }
 }
 
 impl Default for Config {
@@ -256,6 +290,7 @@ impl Default for Config {
             agent_profiles: default_agent_profiles(),
             trust: TrustConfig::default(),
             improve: ImproveConfig::default(),
+            model_prices: BTreeMap::new(),
         }
     }
 }
@@ -1017,6 +1052,7 @@ mod tests {
             agent_profiles: default_agent_profiles(),
             trust: TrustConfig::default(),
             improve: ImproveConfig::default(),
+            model_prices: BTreeMap::new(),
         }
     }
 

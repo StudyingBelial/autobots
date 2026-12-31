@@ -546,7 +546,13 @@ fn call_tool(
                 group_by,
             };
             let runs = history::collect_runs(Path::new(&cfg.logs_dir));
-            let report = eval::compute_eval_report(&runs, &filter);
+            let base_dir = if !cfg.base_dir.trim().is_empty() {
+                PathBuf::from(&cfg.base_dir)
+            } else {
+                PathBuf::from(&cfg.logs_dir)
+            };
+            let frontier_events = crate::telemetry::load_frontier_metrics(&base_dir);
+            let report = eval::compute_eval_report_with_frontier(&runs, &filter, &frontier_events, &cfg.model_prices);
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "autobots_compare" => {

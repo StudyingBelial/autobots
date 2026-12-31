@@ -795,6 +795,94 @@ pub fn load_refusals(base_dir: &Path) -> Vec<RefusalRecord> {
         .collect()
 }
 
+// --- frontier delegation call & size metrics (estimates) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontierMetricKind {
+    Delegate,
+    Result,
+    Apply,
+    Takeover,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one_u64() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FrontierMetricEvent {
+    pub timestamp: String,
+    pub kind: FrontierMetricKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub task_type: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default = "default_one_u64")]
+    pub calls: u64,
+    #[serde(default)]
+    pub card_chars_est: usize,
+    #[serde(default)]
+    pub response_chars_est: usize,
+    #[serde(default)]
+    pub receipt_chars_est: usize,
+    #[serde(default)]
+    pub worker_tokens: u64,
+    #[serde(default)]
+    pub worker_input_tokens: u64,
+    #[serde(default)]
+    pub worker_output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    #[serde(default = "default_true")]
+    pub chars_is_estimate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub fn frontier_metrics_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("frontier_metrics.jsonl")
+}
+
+pub fn record_frontier_metric(
+    base_dir: &Path,
+    event: &FrontierMetricEvent,
+) -> Result<(), String> {
+    fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Failed to create base dir {}: {e}", base_dir.display()))?;
+    let path = frontier_metrics_path(base_dir);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    use std::io::Write;
+    let line = serde_json::to_string(event).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    file.flush().map_err(|e| e.to_string())
+}
+
+pub fn load_frontier_metrics(base_dir: &Path) -> Vec<FrontierMetricEvent> {
+    let path = frontier_metrics_path(base_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<FrontierMetricEvent>(l).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +974,40 @@ not valid json
         let v3 = compute_prompt_version(&dir, &[skill]);
         assert_ne!(v2, v3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontier_metrics_round_trip_preserves_estimate_flag() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("autobots-fm-{nanos}"));
+        let ev = FrontierMetricEvent {
+            timestamp: "2026-12-31 11:00:00".to_string(),
+            kind: FrontierMetricKind::Delegate,
+            job_id: Some("j__run-1".to_string()),
+            task_type: "lint_fix".to_string(),
+            model: "local".to_string(),
+            accepted: true,
+            outcome: Some("ACCEPTED".to_string()),
+            calls: 1,
+            card_chars_est: 123,
+            response_chars_est: 456,
+            receipt_chars_est: 0,
+            worker_tokens: 1000,
+            worker_input_tokens: 600,
+            worker_output_tokens: 400,
+            estimated_cost_usd: Some(0.01),
+            chars_is_estimate: true,
+            note: None,
+        };
+        record_frontier_metric(&dir, &ev).unwrap();
+        let loaded = load_frontier_metrics(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], ev);
+        assert!(loaded[0].chars_is_estimate);
         let _ = fs::remove_dir_all(&dir);
     }
 }

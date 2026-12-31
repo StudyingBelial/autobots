@@ -220,6 +220,10 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .map(|c| c.agent_profiles.clone())
             .unwrap_or_else(default_agent_profiles),
         trust: crate::config::TrustConfig::default(),
+        model_prices: existing
+            .as_ref()
+            .map(|c| c.model_prices.clone())
+            .unwrap_or_default(),
         improve: existing.map(|c| c.improve).unwrap_or_default(),
     };
 

@@ -63,19 +63,88 @@ fn resolve_delegate_agent(cfg: &Config, requested: Option<&str>) -> Option<Strin
     list.first().map(|a| a.name.clone())
 }
 
-fn refused_json(cfg: &Config, card_value: &Value, reason: impl Into<String>) -> Value {
-    let cleaned = reason.into().replace(['\r', '\n'], " ").trim().to_string();
-    let base_dir = if !cfg.base_dir.trim().is_empty() {
+fn metrics_base_dir(cfg: &Config) -> PathBuf {
+    if !cfg.base_dir.trim().is_empty() {
         PathBuf::from(&cfg.base_dir)
     } else {
         PathBuf::from(&cfg.logs_dir)
+    }
+}
+
+fn log_frontier_event(
+    cfg: &Config,
+    kind: crate::telemetry::FrontierMetricKind,
+    job_id: Option<&str>,
+    task_type: &str,
+    model: &str,
+    accepted: bool,
+    outcome: Option<&str>,
+    card_chars_est: usize,
+    response: &Value,
+    receipt_chars_est: usize,
+    worker_tokens: u64,
+    worker_input_tokens: u64,
+    worker_output_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+) {
+    let response_chars_est = serde_json::to_string(response)
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    let ev = crate::telemetry::FrontierMetricEvent {
+        timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        kind,
+        job_id: job_id.map(str::to_string),
+        task_type: task_type.trim().to_string(),
+        model: model.trim().to_string(),
+        accepted,
+        outcome: outcome.map(str::to_string),
+        calls: 1,
+        card_chars_est,
+        response_chars_est,
+        receipt_chars_est,
+        worker_tokens,
+        worker_input_tokens,
+        worker_output_tokens,
+        estimated_cost_usd,
+        chars_is_estimate: true,
+        note: None,
     };
+    let _ = crate::telemetry::record_frontier_metric(&metrics_base_dir(cfg), &ev);
+}
+
+fn refused_json(cfg: &Config, card_value: &Value, reason: impl Into<String>) -> Value {
+    let cleaned = reason.into().replace(['\r', '\n'], " ").trim().to_string();
+    let base_dir = metrics_base_dir(cfg);
     let _ = crate::telemetry::record_refusal(&base_dir, card_value, &cleaned);
-    json!({
+    let resp = json!({
         "accepted": false,
         "status": "refused",
         "reason": cleaned,
-    })
+    });
+    let card_chars = serde_json::to_string(card_value)
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    let task_type = card_value
+        .get("task_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    log_frontier_event(
+        cfg,
+        crate::telemetry::FrontierMetricKind::Delegate,
+        None,
+        task_type,
+        &cfg.model_name,
+        false,
+        Some("REFUSED"),
+        card_chars,
+        &resp,
+        0,
+        0,
+        0,
+        0,
+        None,
+    );
+    resp
 }
 
 fn resolve_git_exe() -> PathBuf {
@@ -142,6 +211,8 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         ));
     };
 
+    let card_chars_est = raw_card.chars().count();
+    let task_type_for_log = card.task_type.clone();
     let base_branch = req
         .branch
         .map(str::trim)
@@ -202,22 +273,69 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
 
     if req.detach {
         let state = runner::detach_run(&opts)?;
-        Ok(json!({
+        let resp = json!({
             "accepted": true,
             "job_id": state.job_id,
             "status": state.state,
             "status_path": state.status_path,
             "log_dir": state.log_dir,
-        }))
+        });
+        log_frontier_event(
+            cfg,
+            crate::telemetry::FrontierMetricKind::Delegate,
+            Some(&state.job_id),
+            &task_type_for_log,
+            &cfg.model_name,
+            true,
+            Some("ACCEPTED"),
+            card_chars_est,
+            &resp,
+            0,
+            0,
+            0,
+            0,
+            None,
+        );
+        Ok(resp)
     } else {
         let summary = runner::run_job(&opts)?;
         let res = delegation_result(cfg, &summary.job_id)?;
-        Ok(json!({
+        let receipt_chars = res
+            .get("receipt")
+            .and_then(Value::as_str)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let outcome_str = res.get("outcome").and_then(Value::as_str);
+        let est_cost = summary.telemetry.cost_usd.or_else(|| {
+            cfg.estimate_model_cost_usd(
+                &summary.model_name,
+                summary.telemetry.input_tokens,
+                summary.telemetry.output_tokens,
+            )
+        });
+        let resp = json!({
             "accepted": true,
             "job_id": summary.job_id,
             "status": summary.overall_status,
             "result": res,
-        }))
+        });
+        log_frontier_event(
+            cfg,
+            crate::telemetry::FrontierMetricKind::Delegate,
+            Some(&summary.job_id),
+            &task_type_for_log,
+            &summary.model_name,
+            true,
+            outcome_str,
+            card_chars_est,
+            &resp,
+            receipt_chars,
+            summary.telemetry.total_tokens,
+            summary.telemetry.input_tokens,
+            summary.telemetry.output_tokens,
+            est_cost,
+        );
+        Ok(resp)
     }
 }
 
@@ -233,13 +351,30 @@ fn read_run_summary(log_dir: &Path) -> Result<RunSummary, String> {
 pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
     let state = orchestrate::resolve_job_state(Path::new(&cfg.logs_dir), job_id, None)?;
     if state.state != "finished" {
-        return Ok(json!({
+        let resp = json!({
             "job_id": state.job_id,
             "state": state.state,
             "stale": state.stale,
             "status_path": state.status_path,
             "error": state.error,
-        }));
+        });
+        log_frontier_event(
+            cfg,
+            crate::telemetry::FrontierMetricKind::Result,
+            Some(&state.job_id),
+            "",
+            &cfg.model_name,
+            false,
+            Some(state.state.as_str()),
+            0,
+            &resp,
+            0,
+            0,
+            0,
+            0,
+            None,
+        );
+        return Ok(resp);
     }
 
     let compact = orchestrate::read_compact_handoff(&state)?;
@@ -300,14 +435,67 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
         ),
     };
 
-    Ok(json!({
+    let resp = json!({
         "job_id": compact.job_id,
         "state": "finished",
         "overall_status": compact.overall_status,
         "outcome": outcome,
         "receipt": receipt,
         "branch": branch,
-    }))
+    });
+    let summary_opt = read_run_summary(Path::new(&state.log_dir)).ok();
+    let (worker_model, wt, wi, wo, est_cost) = match summary_opt.as_ref() {
+        Some(s) => {
+            let cost = s.telemetry.cost_usd.or_else(|| {
+                cfg.estimate_model_cost_usd(
+                    &s.model_name,
+                    s.telemetry.input_tokens,
+                    s.telemetry.output_tokens,
+                )
+            });
+            (
+                s.model_name.as_str(),
+                s.telemetry.total_tokens,
+                s.telemetry.input_tokens,
+                s.telemetry.output_tokens,
+                cost,
+            )
+        }
+        None => (
+            cfg.model_name.as_str(),
+            compact.telemetry.total_tokens,
+            compact.telemetry.input_tokens,
+            compact.telemetry.output_tokens,
+            compact.telemetry.cost_usd.or_else(|| {
+                cfg.estimate_model_cost_usd(
+                    &cfg.model_name,
+                    compact.telemetry.input_tokens,
+                    compact.telemetry.output_tokens,
+                )
+            }),
+        ),
+    };
+    let task_type = crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    log_frontier_event(
+        cfg,
+        crate::telemetry::FrontierMetricKind::Result,
+        Some(&compact.job_id),
+        &task_type,
+        worker_model,
+        outcome == "PASSED",
+        Some(outcome.as_str()),
+        0,
+        &resp,
+        receipt.chars().count(),
+        wt,
+        wi,
+        wo,
+        est_cost,
+    );
+    Ok(resp)
 }
 
 /// Safely merge a PASSED delegated job's task branch into its base branch.
@@ -425,13 +613,34 @@ pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
         let _ = crate::improve::record_finished_job_for_trigger(cfg, &base_dir);
     }
 
-    Ok(json!({
+    let resp = json!({
         "applied": out.applied,
         "job_id": compact.job_id,
         "branch": out.branch,
         "target_branch": out.target_branch,
         "reason": out.reason,
-    }))
+    });
+    let task_type = crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    log_frontier_event(
+        cfg,
+        crate::telemetry::FrontierMetricKind::Apply,
+        Some(&compact.job_id),
+        &task_type,
+        &summary.model_name,
+        out.applied,
+        Some(if out.applied { "APPLIED" } else { "APPLY_REFUSED" }),
+        0,
+        &resp,
+        0,
+        0,
+        0,
+        0,
+        None,
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]

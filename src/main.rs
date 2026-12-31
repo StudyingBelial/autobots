@@ -574,7 +574,13 @@ fn handle_eval_cli(
         include_reused,
         group_by,
     };
-    let report = eval::compute_eval_report(&runs, &filter);
+    let base_dir = if !cfg.base_dir.trim().is_empty() {
+        std::path::PathBuf::from(&cfg.base_dir)
+    } else {
+        std::path::PathBuf::from(&cfg.logs_dir)
+    };
+    let frontier_events = telemetry::load_frontier_metrics(&base_dir);
+    let report = eval::compute_eval_report_with_frontier(&runs, &filter, &frontier_events, &cfg.model_prices);
     if json {
         println!(
             "{}",
