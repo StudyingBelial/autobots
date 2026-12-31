@@ -1,7 +1,8 @@
 use crate::job::normalize_bound;
 use crate::policy::{self, PolicyConfig};
 use crate::task_card::TaskCard;
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -616,6 +617,99 @@ pub fn evaluate_needs_request(
     NeedsDecision::Grant { path: norm }
 }
 
+// --- companion file suggestions from past BLOCKED: NEEDS <path> expansions ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionExpansionRecord {
+    pub timestamp: String,
+    pub job_id: String,
+    pub task_type: String,
+    pub base_bounds: Vec<String>,
+    pub requested_path: String,
+    pub granted: bool,
+}
+
+pub fn companion_expansions_path(base_dir: &Path) -> PathBuf {
+    base_dir.join("companion_expansions.jsonl")
+}
+
+pub fn record_companion_expansion(
+    base_dir: &Path,
+    record: &CompanionExpansionRecord,
+) -> Result<(), String> {
+    fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Failed to create base dir {}: {e}", base_dir.display()))?;
+    let path = companion_expansions_path(base_dir);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    use std::io::Write;
+    let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    file.flush().map_err(|e| e.to_string())
+}
+
+pub fn load_companion_expansions(base_dir: &Path) -> Vec<CompanionExpansionRecord> {
+    let path = companion_expansions_path(base_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<CompanionExpansionRecord>(l).ok())
+        .collect()
+}
+
+fn norm_cmp_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+/// Suggest companion files based on past `BLOCKED: NEEDS <path>` expansions whose
+/// base bounds overlapped `write_bounds`. Read-only suggestions: never widens write access.
+pub fn suggest_companion_files(
+    records: &[CompanionExpansionRecord],
+    write_bounds: &[String],
+    max_suggestions: usize,
+) -> Vec<String> {
+    if records.is_empty() || write_bounds.is_empty() || max_suggestions == 0 {
+        return Vec::new();
+    }
+    let current_set: BTreeSet<String> = write_bounds.iter().map(|b| norm_cmp_path(b)).collect();
+    let mut scores: BTreeMap<String, (usize, String)> = BTreeMap::new();
+
+    for rec in records {
+        let overlaps = rec
+            .base_bounds
+            .iter()
+            .any(|b| current_set.contains(&norm_cmp_path(b)));
+        if !overlaps {
+            continue;
+        }
+        let req_raw = rec.requested_path.trim().replace('\\', "/");
+        let req_norm = norm_cmp_path(&req_raw);
+        if req_norm.is_empty() || current_set.contains(&req_norm) {
+            continue;
+        }
+        let weight = if rec.granted { 2 } else { 1 };
+        let entry = scores.entry(req_norm).or_insert_with(|| (0, req_raw));
+        entry.0 += weight;
+    }
+
+    let mut ranked: Vec<(usize, String)> = scores.into_values().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(max_suggestions)
+        .map(|(_, path)| path)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,5 +955,69 @@ mod tests {
             false,
         );
         assert!(matches!(invalid, NeedsDecision::NeedsDecision { .. }));
+    }
+
+    #[test]
+    fn companion_file_suggestions_rank_history_and_exclude_existing_bounds() {
+        let dir = make_temp_dir("companion-suggest");
+        let base_bounds = vec!["src/parser.rs".to_string()];
+
+        record_companion_expansion(
+            &dir,
+            &CompanionExpansionRecord {
+                timestamp: "2026-12-31 10:00:00".to_string(),
+                job_id: "j__run-1".to_string(),
+                task_type: "pattern_edit".to_string(),
+                base_bounds: base_bounds.clone(),
+                requested_path: "src/lexer.rs".to_string(),
+                granted: true,
+            },
+        )
+        .unwrap();
+        record_companion_expansion(
+            &dir,
+            &CompanionExpansionRecord {
+                timestamp: "2026-12-31 10:01:00".to_string(),
+                job_id: "j__run-2".to_string(),
+                task_type: "pattern_edit".to_string(),
+                base_bounds: base_bounds.clone(),
+                requested_path: "src/tokens.rs".to_string(),
+                granted: false,
+            },
+        )
+        .unwrap();
+        record_companion_expansion(
+            &dir,
+            &CompanionExpansionRecord {
+                timestamp: "2026-12-31 10:02:00".to_string(),
+                job_id: "j__run-3".to_string(),
+                task_type: "pattern_edit".to_string(),
+                base_bounds: vec!["src/unrelated.rs".to_string()],
+                requested_path: "src/other.rs".to_string(),
+                granted: true,
+            },
+        )
+        .unwrap();
+
+        let loaded = load_companion_expansions(&dir);
+        assert_eq!(loaded.len(), 3);
+
+        // Suggests src/lexer.rs first (granted weight=2) then src/tokens.rs (weight=1), ignoring unrelated.
+        let s1 = suggest_companion_files(&loaded, &["src/parser.rs".to_string()], 5);
+        assert_eq!(s1, vec!["src/lexer.rs".to_string(), "src/tokens.rs".to_string()]);
+
+        // Already-included files are excluded.
+        let s2 = suggest_companion_files(
+            &loaded,
+            &["src/parser.rs".to_string(), "src/lexer.rs".to_string()],
+            5,
+        );
+        assert_eq!(s2, vec!["src/tokens.rs".to_string()]);
+
+        // Verify read-only: suggestions respect max_suggestions.
+        let s3 = suggest_companion_files(&loaded, &["src/parser.rs".to_string()], 1);
+        assert_eq!(s3, vec!["src/lexer.rs".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

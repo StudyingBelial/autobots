@@ -284,6 +284,9 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
 
     let card_chars_est = raw_card.chars().count();
     let task_type_for_log = card.task_type.clone();
+    let companion_records = crate::context::load_companion_expansions(&metrics_base_dir(cfg));
+    let suggested_companion_files =
+        crate::context::suggest_companion_files(&companion_records, &card.write_bounds, 5);
     let base_branch = req
         .branch
         .map(str::trim)
@@ -377,13 +380,16 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
                         ),
                         None => (cfg.model_name.as_str(), 0, 0, 0, None),
                     };
-                    let resp = json!({
+                    let mut resp = json!({
                         "accepted": true,
                         "timed_out": false,
                         "job_id": state.job_id,
                         "status": res.get("overall_status").cloned().unwrap_or(json!("finished")),
                         "result": res,
                     });
+                    if !suggested_companion_files.is_empty() {
+                        resp["suggested_companion_files"] = json!(suggested_companion_files);
+                    }
                     log_frontier_event(
                         cfg,
                         crate::telemetry::FrontierMetricKind::Delegate,
@@ -403,7 +409,7 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
                     return Ok(resp);
                 }
                 WaitOutcome::TimedOut(cur) => {
-                    let resp = json!({
+                    let mut resp = json!({
                         "accepted": true,
                         "timed_out": true,
                         "waited_secs": wait_secs,
@@ -412,6 +418,9 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
                         "status_path": cur.status_path,
                         "log_dir": cur.log_dir,
                     });
+                    if !suggested_companion_files.is_empty() {
+                        resp["suggested_companion_files"] = json!(suggested_companion_files);
+                    }
                     log_frontier_event(
                         cfg,
                         crate::telemetry::FrontierMetricKind::Delegate,
@@ -432,13 +441,16 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
                 }
             }
         }
-        let resp = json!({
+        let mut resp = json!({
             "accepted": true,
             "job_id": state.job_id,
             "status": state.state,
             "status_path": state.status_path,
             "log_dir": state.log_dir,
         });
+        if !suggested_companion_files.is_empty() {
+            resp["suggested_companion_files"] = json!(suggested_companion_files);
+        }
         log_frontier_event(
             cfg,
             crate::telemetry::FrontierMetricKind::Delegate,

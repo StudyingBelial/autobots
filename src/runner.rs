@@ -2403,6 +2403,24 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                                 scope_expanded,
                             ) {
                                 context::NeedsDecision::Grant { path } => {
+                                    let exp_base = if !cfg.base_dir.trim().is_empty() {
+                                        PathBuf::from(&cfg.base_dir)
+                                    } else {
+                                        PathBuf::from(&cfg.logs_dir)
+                                    };
+                                    let _ = context::record_companion_expansion(
+                                        &exp_base,
+                                        &context::CompanionExpansionRecord {
+                                            timestamp: chrono::Local::now()
+                                                .format("%Y-%m-%d %H:%M:%S")
+                                                .to_string(),
+                                            job_id: history::make_job_id(&loaded.name, run_number),
+                                            task_type: card.task_type.clone(),
+                                            base_bounds: effective_write_bounds.clone(),
+                                            requested_path: path.clone(),
+                                            granted: true,
+                                        },
+                                    );
                                     effective_write_bounds.push(path.clone());
                                     scope_expanded = true;
                                     max_attempts = max_attempts.saturating_add(1);
@@ -2436,6 +2454,24 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                                     continue;
                                 }
                                 context::NeedsDecision::NeedsDecision { reason } => {
+                                    let exp_base = if !cfg.base_dir.trim().is_empty() {
+                                        PathBuf::from(&cfg.base_dir)
+                                    } else {
+                                        PathBuf::from(&cfg.logs_dir)
+                                    };
+                                    let _ = context::record_companion_expansion(
+                                        &exp_base,
+                                        &context::CompanionExpansionRecord {
+                                            timestamp: chrono::Local::now()
+                                                .format("%Y-%m-%d %H:%M:%S")
+                                                .to_string(),
+                                            job_id: history::make_job_id(&loaded.name, run_number),
+                                            task_type: card.task_type.clone(),
+                                            base_bounds: effective_write_bounds.clone(),
+                                            requested_path: req_path.clone(),
+                                            granted: false,
+                                        },
+                                    );
                                     let two_line = format_two_line_reason(
                                         &format!("BLOCKED: NEEDS {req_path}"),
                                         &reason,
