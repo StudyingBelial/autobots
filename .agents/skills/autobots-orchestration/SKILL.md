@@ -11,29 +11,30 @@ description: >-
 
 # Autobots Orchestration
 
-Single unified skill for cold-orchestrating small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `autobots`. Keep context light: read the focused reference file for the phase you are in instead of guessing schemas or rules.
+Cold-orchestrate small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `autobots`. Keep context light: read the focused reference file on demand instead of guessing schemas.
 
 ## Lean Delegation Loop (Default for Bounded Work)
 
-When running with `autobots mcp --lean` (or calling the front-door tools in full mode), use the 3-tool loop:
+Use the 3-tool loop (`autobots mcp --lean` or full mode):
 
-1. **Delegate**: Call `delegate(card, project_dir)` with a strict `TaskCard`. It returns `{ accepted: true, job_id, status_path }` or a one-line refusal.
-2. **End the turn immediately**: **Never poll** in a loop while the local worker runs. Reuse detached execution and completion callbacks (`on_complete`, `sentinel`, `webhook`, `notify`).
-3. **Read receipt & apply**: On wake/follow-up, call `result(job_id)` to get the compact machine-only receipt (max 5 lines).
-   - `PASSED`: review according to the receipt's review level, then call `apply(job_id)`. `apply` refuses dirty trees, `UNSECURE` runs, and conflicting moved bases without switching branches (and returns the branch name if it cannot merge safely).
-   - `RETURNED` / `NEEDS_DECISION`: **never repair a returned diff**. Leave the branch unmerged and redo returned work directly on the frontier (or escalate `NEEDS_DECISION` to the user).
+1. **Delegate**: Call `delegate(card, project_dir)` with a strict `TaskCard`. Pass `wait_secs` (clamped below MCP client timeout) for fast tasks to avoid a separate `result` call; on timeout it returns `{ accepted: true, timed_out: true, job_id }` without losing or duplicating the job.
+2. **End the turn immediately** if still running: **never poll** in a loop. Reuse detached execution and completion callbacks (`on_complete`, `sentinel`, `webhook`, `notify`).
+3. **Read receipt & act**: On wake, call `result(job_id)` for the compact machine-only receipt (max 5 lines, capped at `max_receipt_chars`, default 2,000).
+   - `PASSED`: follow the receipt's review level, then call `apply(job_id)`. `apply` refuses dirty trees, `UNSECURE` runs, and conflicting moved bases without switching `HEAD`.
+   - `RETURNED` / `NEEDS_DECISION`: **never repair a returned diff**. Use `code`, `assertion`, `files`, and `next` (`rescope`, `escalate`, `take_over`) to pick the next step without reading logs. Partial work stays off the main tree.
 
-### When to Delegate
+### When NOT to Delegate
 
-Default: **keep work with the frontier** unless every check holds:
-- `task_type` is allowed: `boilerplate`, `lint_fix`, `tests_from_cases`, or `pattern_edit`.
-- There is a concrete machine check in `accept.cmd` (a zero-test filter fails the gate).
-- `write_bounds` lists explicit files/dirs within the limit (default: at most 3 files) and does **not** overlap `accept.test_files` or `accept.supplied_tests`.
-- No path matches the risk list (`auth`, `concurrency`, `migrations`, `sandbox`, `audit`).
+Keep work on the frontier by default. **Do not delegate** if any of these hold:
+- A tiny 1-file edit is cheaper to make directly than writing a card and reviewing a receipt.
+- Requirements are ambiguous, exploratory, or require design judgment / public API or schema changes.
+- `task_type` is not allowed (`boilerplate`, `lint_fix`, `tests_from_cases`, `pattern_edit`) or was refused by history policy (use `override_history: true` only intentionally).
+- There is no concrete machine check in `accept.cmd` (zero-test filters fail the gate), paths don't exist yet without `allow.new_files: true`, or supplied bug-fix tests don't fail first in the sandbox.
+- `write_bounds` exceeds 3 explicit files, overlaps `accept.test_files` / `accept.supplied_tests`, or matches risk paths (`auth`, `concurrency`, `migrations`, `sandbox`, `audit`).
 
-### How to Write a TaskCard
+### How to Write a Short TaskCard
 
-`TaskCard` is strict (`deny_unknown_fields` — extra keys are refused):
+`TaskCard` is strict (`deny_unknown_fields`). Keep `goal` and `decisions` to one concrete line each, list only the needed `symbols`, and pass `project_dir` as a sibling argument:
 
 ```json
 {
@@ -47,24 +48,25 @@ Default: **keep work with the frontier** unless every check holds:
 }
 ```
 
-- Pass `project_dir` as a sibling argument to `delegate`, not inside `card`.
-- Keep `goal` and `decisions` short and concrete; the host builds the context packet automatically.
-- For `tests_from_cases`, list every required case in `accept.cases` so the gate verifies each case ran and passed.
-- For `lint_fix` or `accept.supplied_tests`, the acceptance check must fail before the worker starts and pass after.
+- For `tests_from_cases`, list every case in `accept.cases`.
+- For `lint_fix` or `accept.supplied_tests`, the check must fail before the worker starts and pass after.
+- `suggested_companion_files` in `delegate` responses are read-only hints from past `BLOCKED: NEEDS` requests; they never widen write access.
+
+### When to Read a Full Diff
+
+Do **not** read full diffs by default. Open `autobots_diff` (or `partial_diff_path` / logs) only when:
+- The receipt asks for review (`review: full`, `sampled (review)`, or `sampled (review: risk)`).
+- The receipt reports `public API changed`, `UNSECURE`, or an unverified check.
+- You chose `take_over` or `rescope` on a `RETURNED` / `NEEDS_DECISION` task and need the partial diff.
 
 ## Full Cold-Orchestration Loop (MCP)
 
-Use this 4-step loop so zero frontier tokens are burned while local `pi` executes:
+1. **Validate first**: `autobots_validate_job` with inline `spec` (preferred) or existing `job`. Confirm clean git repo and non-detached `HEAD`.
+2. **Submit detached**: `autobots_run_job` with `detach: true` (default) and optional `notify`, `sentinel`, `webhook`, or `on_complete`.
+3. **End the turn immediately**: Return `job_id` and `status_path`; do **not** poll.
+4. **Inspect on wake**: `autobots_status`, then `autobots_get_handoff` (`include_markdown: true` only when needed). Use `autobots_logs`, `autobots_diff`, `autobots_cancel`, `autobots_resume_job`, `autobots_eval`, `autobots_compare` only when needed.
 
-1. **Validate first**: Call `autobots_validate_job` with an inline `spec` (preferred — no manual folder authoring) or an existing `job` name/path. Confirm the target repo is a top-level git repo with a clean working tree and non-detached `HEAD`.
-2. **Submit detached**: Call `autobots_run_job` with `detach: true` (default) and optional `notify`, `sentinel`, `webhook`, or `on_complete`.
-3. **End the turn immediately**: Return `job_id` and `status_path` to the user. Do **not** poll in a loop while the local worker runs.
-4. **Inspect on follow-up / wake**:
-   - `autobots_status` for live or finished state.
-   - `autobots_get_handoff` for the compact machine-readable handoff (`include_markdown: true` only when full prose/diff is needed).
-   - Only if needed: `autobots_logs`, `autobots_diff`, `autobots_cancel`, `autobots_resume_job`, `autobots_eval`, `autobots_compare`.
-
-Use `autobots_list_agents` or `autobots_health` before submitting if unsure which agent or local model endpoint is ready.
+Use `autobots_list_agents` or `autobots_health` if unsure which agent or local model endpoint is ready.
 
 ## Agent Roster
 
@@ -72,22 +74,20 @@ Use `autobots_list_agents` or `autobots_health` before submitting if unsure whic
 - `argus` — research / review (read-only; `edit,write,powershell,bash` excluded)
 - `sisyphus` — automation (`read,edit,write,powershell,grep,find,ls`)
 
-Tasks can override `agent`, `provider`, `model`, `test_cmd`, `task_timeout_secs`, `max_retries`, and `stop_on` individually to run **implement → test → review → fix** loops.
-
 ## Safety & Isolation Rules
 
-- **Clean repo, non-mutating HEAD**: `autobots` creates `job/<job_name>` and linked worktrees `task/<job_name>/<task_name>` without switching your active `HEAD` or auto-committing.
-- **Process hardening & redaction**: Tasks run inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), with isolated per-task `TEMP`/`TMP`, secret env vars stripped, elevated admin privileges dropped via a restricted token when launched elevated, and secrets redacted from logs, handoffs, and `config show`.
-- **Tightened audit bounds**: `allowed_roots` permits only the task worktree, its `<project_dir>\.git\worktrees\<wt>` metadata dir, task log dir, and isolated task temp dir (not the whole `project_dir`).
-- **Never merge `UNSECURE`**: Any edit outside `write_bounds`, out-of-scope path reference, or branch/`HEAD` change flags the task `UNSECURE` and exits non-zero. If `HEAD` changes, a `commit_diff` is captured in the handoff. No auto-reversion occurs; inspect before discarding.
-- **Check both signals**: Process exit code (`exit 0`, `exit N`, `timeout`) is separate from parsed `Worker Status` (`PASS` / `FAIL` / `BLOCKED` / `UNKNOWN`). Silent exit-`0` failures are caught by `Worker Status` and fail the overall run.
+- **Clean repo, non-mutating HEAD**: Creates `job/<job_name>` and linked worktrees `task/<job_name>/<task_name>` without switching `HEAD` or auto-committing.
+- **Process hardening & redaction**: Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), isolated `TEMP`/`TMP`, secret env vars stripped, restricted token when elevated, secrets redacted from logs/handoffs/`config show`.
+- **Tightened audit bounds**: `allowed_roots` permits only the task worktree, its `.git\worktrees\<wt>` metadata dir, task log dir, and isolated task temp dir. Detects Windows, extended-length, UNC, MSYS/Cygwin/WSL, and `..` traversal paths (see `docs/audit_blind_spots.md`).
+- **Never merge `UNSECURE`**: Out-of-bounds edits, out-of-scope path refs, or branch/`HEAD` changes flag `UNSECURE` and exit non-zero. Check both process exit code and `Worker Status`.
+- **Cost accounting**: `autobots eval` reports calls, estimated chars, worker tokens, and cost per accepted change (including failed/refused/takeover work; see `docs/frontier_accounting.md`).
 - **No unwanted changes**: Do not merge, delete branches/worktrees, revert files, edit `agents/`, or start a new job without user approval.
 
 ## Phase Reference Guides (Read On Demand)
 
-- **Creating / scaffolding jobs (`inline spec`, `job.json`, `write_bounds`, prompt rules, CLI fallback)**: [references/create.md](references/create.md)
-- **Reading handoffs & deciding next steps (compact JSON, markdown, test sweep, merge/retry/resume)**: [references/handoff.md](references/handoff.md)
-- **Post-run quality sweep (`UNSECURE`, small-model defects, `lint_rules.md`, `orchestrator_v2_brief.md`, skill upgrades)**: [references/inspect.md](references/inspect.md)
+- **Creating / scaffolding jobs**: [references/create.md](references/create.md)
+- **Reading handoffs & deciding next steps**: [references/handoff.md](references/handoff.md)
+- **Post-run quality sweep**: [references/inspect.md](references/inspect.md)
 
 ## Quick MCP Tool Index
 
