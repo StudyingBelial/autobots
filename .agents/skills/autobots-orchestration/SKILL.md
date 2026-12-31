@@ -13,6 +13,39 @@ description: >-
 
 Cold-orchestrate small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `autobots`. Keep context light: read the focused reference file on demand instead of guessing schemas.
 
+## Change Routing
+
+The main agent chooses the route; `autobots` keeps its existing eligibility policy and can still refuse a delegation.
+
+| Route | When |
+| --- | --- |
+| Direct | All tiny conditions below hold |
+| `delegate` | One bounded, testable task that is not tiny |
+| `drive` | Dependent tasks or a design decision |
+
+**Tiny** (all required):
+- Cause is known.
+- At most 2 files and 20 changed lines (added + removed).
+- No change to a public interface, dependency, migration, security code, test, or CI workflow.
+- An existing command can verify it.
+
+User instructions ("fix it yourself", "delegate it") override the route, but never protected paths, approvals, or safety rules.
+
+### Direct Route
+
+1. State the route and reason in one line.
+2. Make the edit.
+3. Check size with `git diff --numstat`, counting only this change.
+4. Run the verifying command and show the diff. Do not push without approval.
+
+If the change outgrows the limit, stop and say so. Keep the partial diff and ask whether to continue directly or delegate; do not discard the user's work.
+
+### Refused Delegation & Limits
+
+- A refusal by the eligibility policy does not make a change tiny. Report the refusal reason and ask the user how to proceed.
+- Direct edits have no `autobots` gate, audit, or receipt; CI and user review are the checks.
+- For tuning, log per fix: route, files, lines, frontier tokens (if shown), and whether it passed first time. Adjust limits after about 20 fixes.
+
 ## Lean Delegation Loop (Default for Bounded Work)
 
 Use the 3-tool loop (`autobots mcp --lean` or full mode):
@@ -26,7 +59,7 @@ Use the 3-tool loop (`autobots mcp --lean` or full mode):
 ### When NOT to Delegate
 
 Keep work on the frontier by default. **Do not delegate** if any of these hold:
-- A tiny 1-file edit is cheaper to make directly than writing a card and reviewing a receipt.
+- The change qualifies as tiny under Change Routing (take the direct route instead).
 - Requirements are ambiguous, exploratory, or require design judgment / public API or schema changes.
 - `task_type` is not allowed (`boilerplate`, `lint_fix`, `tests_from_cases`, `pattern_edit`) or was refused by history policy (use `override_history: true` only intentionally).
 - There is no concrete machine check in `accept.cmd` (zero-test filters fail the gate), paths don't exist yet without `allow.new_files: true`, or supplied bug-fix tests don't fail first in the sandbox.
