@@ -20,6 +20,7 @@ mod setup;
 mod shell;
 mod task_card;
 mod telemetry;
+mod trust;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -221,6 +222,14 @@ enum Commands {
     Mcp {
         #[arg(long)]
         lean: bool,
+    },
+    Feedback {
+        #[arg(value_name = "JOB_ID")]
+        job_id: String,
+        #[arg(value_name = "VERDICT")]
+        verdict: String,
+        #[arg(long)]
+        json: bool,
     },
     Run {
         #[arg(value_name = "JOB")]
@@ -1045,6 +1054,33 @@ fn handle_diff_cli(
     Ok(())
 }
 
+fn handle_feedback_cli(
+    config_override: Option<&std::path::Path>,
+    job_id: &str,
+    verdict_raw: &str,
+    json: bool,
+) -> Result<(), String> {
+    let verdict = trust::FeedbackVerdict::parse(verdict_raw)?;
+    let cfg_path = config::resolve_config_path(config_override)?;
+    let cfg = config::load_config(&cfg_path)?;
+    let ledger = trust::ledger_path(&cfg);
+    let task_type = trust::find_task_type_for_job(&ledger, job_id)?
+        .ok_or_else(|| format!("Job '{job_id}' not found in trust ledger ({}).", ledger.display()))?;
+    let entry = trust::append_feedback(&ledger, job_id, &task_type, verdict)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?);
+    } else {
+        println!(
+            "Recorded feedback '{}' for {} (task_type={}) in {}",
+            verdict.as_str(),
+            job_id,
+            task_type,
+            ledger.display()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let json_err_mode = matches!(
@@ -1064,6 +1100,7 @@ fn main() -> ExitCode {
             | Some(Commands::Agents { json: true })
             | Some(Commands::Eval { json: true, .. })
             | Some(Commands::Compare { json: true, .. })
+            | Some(Commands::Feedback { json: true, .. })
     );
 
     match cli.command {
@@ -1195,6 +1232,14 @@ fn main() -> ExitCode {
                 eprintln!("MCP ERROR: {err}");
                 ExitCode::FAILURE
             }
+        },
+        Some(Commands::Feedback {
+            job_id,
+            verdict,
+            json,
+        }) => match handle_feedback_cli(cli.config.as_deref(), &job_id, &verdict, json) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => emit_json_or_stderr(&err, json),
         },
         Some(Commands::Run {
             job_pos,
@@ -1485,6 +1530,7 @@ fn main() -> ExitCode {
                 | Some(Commands::Logs { .. })
                 | Some(Commands::Diff { .. })
                 | Some(Commands::Mcp { .. })
+                | Some(Commands::Feedback { .. })
                 | Some(Commands::Run { .. })
                 | Some(Commands::Resume { .. }) => unreachable!(),
                 None => shell::run_shell(cli.config.as_deref()),

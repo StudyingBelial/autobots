@@ -16,6 +16,7 @@ use crate::policy;
 use crate::sandbox::{self, LineCallback, RunResult};
 use crate::task_card::TaskCard;
 use crate::telemetry::{self, Telemetry};
+use crate::trust;
 use chrono::Local;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -2034,6 +2035,24 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     unverified_checks: &[],
                     branch: Some(&task_branch),
                 });
+                if let Some(card) = task_card_opt {
+                    let _ = trust::append_run(
+                        &trust::ledger_path(cfg),
+                        trust::RunLedgerEntry {
+                            timestamp: String::new(),
+                            job_id: history::make_job_id(&loaded.name, run_number),
+                            task_name: task.name.clone(),
+                            task_type: card.task_type.clone(),
+                            model: task_model.clone(),
+                            outcome: DelegationOutcome::Returned.as_str().to_string(),
+                            retries: 0,
+                            worker_tokens: 0,
+                            receipt_size: receipt.len(),
+                            risk_flag: false,
+                            review_level: "full".to_string(),
+                        },
+                    );
+                }
                 log_line!(quiet, "Delegated task '{}' returned before worker:\n{receipt}", task.name);
                 let note = pre_refusal_reasons.join("; ");
                 task_outcomes.insert(task.name.clone(), (task_branch.clone(), false));
@@ -2615,6 +2634,32 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             task_telemetry.duration_ms = task_duration_ms;
             task_telemetry.duration_secs = task_duration_ms / 1000;
             task_telemetry.ensure_totals();
+
+            if let (Some(card), Some(outcome), Some(ref receipt)) =
+                (task_card_opt, last_delegation_outcome, &delegation_receipt)
+            {
+                let risk_flag = !last_audit.secure
+                    || last_arch_report
+                        .as_ref()
+                        .map(|ar| ar.has_flags() || ar.requires_frontier_review)
+                        .unwrap_or(false);
+                let _ = trust::append_run(
+                    &trust::ledger_path(cfg),
+                    trust::RunLedgerEntry {
+                        timestamp: String::new(),
+                        job_id: history::make_job_id(&loaded.name, run_number),
+                        task_name: task.name.clone(),
+                        task_type: card.task_type.clone(),
+                        model: task_model.clone(),
+                        outcome: outcome.as_str().to_string(),
+                        retries: attempts_done.saturating_sub(1),
+                        worker_tokens: task_telemetry.total_tokens,
+                        receipt_size: receipt.len(),
+                        risk_flag,
+                        review_level: "full".to_string(),
+                    },
+                );
+            }
 
             log_line!(
                 quiet,
