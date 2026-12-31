@@ -5,12 +5,15 @@ use crate::config::{
     resolve_config_path, sync_pi_models_json_ex, Config, DependencyMode,
 };
 use crate::deps;
+use crate::gate;
 use crate::git;
-use crate::handoff::{self, fmt_exit_pub, HandoffReport, StageRecord, TaskRecord};
+use crate::handoff::{self, fmt_exit_pub, DelegationOutcome, HandoffReport, ReceiptInput, StageRecord, TaskRecord};
 use crate::history::{self, AttemptSummary, RunSummary, TaskSummary};
 use crate::job;
 use crate::orchestrate::{self, CallbackConfig, JobState};
+use crate::policy;
 use crate::sandbox::{self, LineCallback, RunResult};
+use crate::task_card::TaskCard;
 use crate::telemetry::{self, Telemetry};
 use chrono::Local;
 use std::collections::{BTreeMap, HashSet};
@@ -168,6 +171,127 @@ fn never_retry_reason(kinds: &[&'static str]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+// --- delegated task retry & receipt helpers (step 2.5) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DelegatedRetryDecision {
+    Passed,
+    RetryFresh,
+    ReturnNoRetry(Vec<String>),
+    ReturnExhausted(Vec<String>),
+}
+
+fn single_line_clean(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn format_two_line_reason(primary: &str, detail: &str) -> Vec<String> {
+    let l1 = single_line_clean(primary);
+    let l2 = single_line_clean(detail);
+    vec![
+        if l1.is_empty() {
+            "delegated gate failed".to_string()
+        } else {
+            l1
+        },
+        if l2.is_empty() {
+            "branch left unmerged for frontier review".to_string()
+        } else {
+            l2
+        },
+    ]
+}
+
+fn decide_delegated_retry_action(
+    attempt: u32,
+    max_attempts: u32,
+    security_or_protected: bool,
+    reasons: &[String],
+) -> DelegatedRetryDecision {
+    if reasons.is_empty() {
+        return DelegatedRetryDecision::Passed;
+    }
+    let first_err = reasons
+        .first()
+        .map(String::as_str)
+        .unwrap_or("gate check failed");
+    if security_or_protected {
+        return DelegatedRetryDecision::ReturnNoRetry(format_two_line_reason(
+            &format!("security violation: {first_err}"),
+            "returned immediately with no retry; branch left unmerged",
+        ));
+    }
+    if attempt < max_attempts {
+        return DelegatedRetryDecision::RetryFresh;
+    }
+    DelegatedRetryDecision::ReturnExhausted(format_two_line_reason(
+        first_err,
+        &format!("failed after {attempt} attempts (1 fresh retry); branch left unmerged"),
+    ))
+}
+
+fn extract_first_failing_error(
+    test_result: Option<&RunResult>,
+    reasons: &[String],
+) -> String {
+    if let Some(tr) = test_result {
+        if !tr.success() {
+            for stream in [&tr.stderr, &tr.stdout] {
+                for line in stream.lines() {
+                    let t = line.trim();
+                    let lower = t.to_ascii_lowercase();
+                    if lower.starts_with("error")
+                        || lower.contains("failed")
+                        || lower.contains("assertion")
+                        || lower.contains("panicked")
+                    {
+                        return single_line_clean(t);
+                    }
+                }
+            }
+            for stream in [&tr.stderr, &tr.stdout] {
+                if let Some(first_non_empty) = stream.lines().map(str::trim).find(|l| !l.is_empty())
+                {
+                    return single_line_clean(first_non_empty);
+                }
+            }
+        }
+    }
+    reasons
+        .first()
+        .map(|s| single_line_clean(s))
+        .unwrap_or_else(|| "acceptance check failed".to_string())
+}
+
+fn build_delegated_retry_feedback(
+    card: &TaskCard,
+    diff_patch: &str,
+    first_error: &str,
+) -> String {
+    let card_json = serde_json::to_string_pretty(card).unwrap_or_else(|_| "{}".to_string());
+    let diff_body = tail_lines_capped(diff_patch, 200);
+    let mut fb = String::new();
+    fb.push_str("# Fresh Retry (Attempt 2 of 2)\n\n");
+    fb.push_str("Your previous attempt failed. Start fresh using only the card, current diff, and first failing error below.\n\n");
+    fb.push_str("## Task Card\n```json\n");
+    fb.push_str(&card_json);
+    fb.push_str("\n```\n\n");
+    fb.push_str("## Current Diff\n```diff\n");
+    if diff_body.is_empty() {
+        fb.push_str("(no diff yet)\n");
+    } else {
+        fb.push_str(&diff_body);
+        fb.push('\n');
+    }
+    fb.push_str("```\n\n");
+    fb.push_str("## First Failing Error\n```text\n");
+    fb.push_str(first_error);
+    fb.push_str("\n```\n\n");
+    fb.push_str("Fix the root cause strictly inside `write_bounds` without modifying protected files. ");
+    fb.push_str("End your final message with `STATUS: PASS`, `STATUS: FAIL`, or `STATUS: BLOCKED`.\n");
+    fb
 }
 
 fn matching_stop_condition<'a>(kinds: &[&'static str], stop_on: &'a [String]) -> Option<&'a str> {
@@ -1614,11 +1738,30 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     .or(loaded.task_timeout_secs)
                     .unwrap_or(cfg.task_timeout_secs),
             );
-            let max_retries = ctx
-                .max_retries_override
-                .or(task.max_retries)
-                .or(loaded.max_retries)
-                .unwrap_or(cfg.max_retries);
+            let task_card_opt = task.task_card.as_ref();
+            let is_delegated = task_card_opt.is_some();
+            let effective_write_bounds: Vec<String> = match task_card_opt {
+                Some(card) if !card.write_bounds.is_empty() => card.write_bounds.clone(),
+                _ => task.write_bounds.clone(),
+            };
+            let effective_test_cmd: Option<String> = match task_card_opt {
+                Some(card) if !card.accept.cmd.trim().is_empty() => {
+                    Some(card.accept.cmd.trim().to_string())
+                }
+                _ => task.test_cmd.clone(),
+            };
+            let effective_test_files: Vec<String> = match task_card_opt {
+                Some(card) => gate::effective_test_files(&card.accept),
+                None => Vec::new(),
+            };
+            let max_retries = if is_delegated {
+                1
+            } else {
+                ctx.max_retries_override
+                    .or(task.max_retries)
+                    .or(loaded.max_retries)
+                    .unwrap_or(cfg.max_retries)
+            };
             let stop_on = resolve_stop_on(
                 ctx.stop_on_override,
                 task.stop_on.as_deref(),
@@ -1794,10 +1937,107 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             log_line!(quiet, "Branch:   {task_branch}");
             log_line!(quiet, "Worktree: {}", git::strip_win_prefix(&wt_dir).display());
 
+            // Pre-worker delegation checks (Steps 1.2, 2.1, 2.2).
+            let mut pre_refusal_reasons: Vec<String> = Vec::new();
+            if let Some(card) = task_card_opt {
+                if let policy::Eligibility::Refused(reason) =
+                    policy::check_eligibility(card, &policy::PolicyConfig::default())
+                {
+                    pre_refusal_reasons.push(reason);
+                } else if let Err(reason) =
+                    gate::check_test_write_overlap(&effective_write_bounds, &effective_test_files)
+                {
+                    pre_refusal_reasons.push(reason);
+                } else if let Err(e) =
+                    gate::stage_supplied_tests(&tc.git, &wt_dir, &card.accept.supplied_tests)
+                {
+                    pre_refusal_reasons.push(e);
+                }
+            }
+
             let agents_md = task_agent.dir.join("AGENTS.md");
             let agents_md_opt = agents_md.is_file().then_some(agents_md.as_path());
 
             let initial_before = git::snapshot_worktree(&tc.git, &wt_dir)?;
+            let base_sha = initial_before.head_sha.clone();
+
+            if pre_refusal_reasons.is_empty() {
+                if let Some(card) = task_card_opt {
+                    if gate::requires_pre_worker_failure(&card.task_type, &card.accept) {
+                        log_line!(quiet, "Running pre-worker acceptance check for '{}'...", task.name);
+                        let pre_stdout = task_log_dir.join("pre_accept_stdout.log");
+                        let pre_stderr = task_log_dir.join("pre_accept_stderr.log");
+                        let pre_res = sandbox::run_powershell_cmd(
+                            &card.accept.cmd,
+                            &wt_dir,
+                            task_timeout,
+                            &pre_stdout,
+                            &pre_stderr,
+                            !quiet,
+                            Some(&task_temp_dir),
+                            &extra_secrets,
+                        )?;
+                        if let Err(reason) =
+                            gate::evaluate_pre_worker(&card.task_type, &card.accept, &pre_res)
+                        {
+                            pre_refusal_reasons.push(reason);
+                        }
+                    }
+                }
+            }
+
+            if !pre_refusal_reasons.is_empty() {
+                let receipt = handoff::format_receipt(&ReceiptInput {
+                    outcome: DelegationOutcome::Returned,
+                    file_count: 0,
+                    tests_passed: None,
+                    tests_total: None,
+                    public_api_note: "no public API change",
+                    review_level: "full",
+                    reasons: &pre_refusal_reasons,
+                    unverified_checks: &[],
+                    branch: Some(&task_branch),
+                });
+                log_line!(quiet, "Delegated task '{}' returned before worker:\n{receipt}", task.name);
+                let note = pre_refusal_reasons.join("; ");
+                task_outcomes.insert(task.name.clone(), (task_branch.clone(), false));
+                task_records.push(TaskRecord {
+                    name: task.name.clone(),
+                    agent_name: task_agent.name.clone(),
+                    model_name: task_model,
+                    prompt_version: task_prompt_version,
+                    branch: task_branch,
+                    base_ref,
+                    worktree: wt_dir,
+                    write_bounds: effective_write_bounds,
+                    depends_on: task.depends_on.clone(),
+                    attempts: 0,
+                    attempt_history: Vec::new(),
+                    stopped_reason: Some(note.clone()),
+                    merge_note: Some(note),
+                    merge_failed: true,
+                    skipped: true,
+                    reused: false,
+                    reused_from_run: None,
+                    duration_ms: 0,
+                    telemetry: Telemetry::default(),
+                    run_result: empty_run_result(),
+                    audit: empty_audit("BLOCKED"),
+                    test_result: None,
+                    test_result_label: None,
+                    process_label: None,
+                    diff_stat: String::new(),
+                    diff_patch: String::new(),
+                    commit_diff: String::new(),
+                    delegation_outcome: Some(DelegationOutcome::Returned),
+                    delegation_receipt: Some(receipt),
+                });
+                job_state.tasks_completed = task_records.len();
+                job_state.touch();
+                let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
+                continue;
+            }
+
             let max_attempts = max_retries.saturating_add(1);
             let mut attempt_history: Vec<AttemptSummary> = Vec::new();
             let mut stopped_reason: Option<String> = None;
@@ -1824,6 +2064,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             let mut last_diff_stat = String::new();
             let mut last_eligible = false;
             let mut last_ineligible_reason = String::new();
+            let mut last_delegation_outcome: Option<DelegationOutcome> = None;
+            let mut last_delegation_reasons: Vec<String> = Vec::new();
+            let mut last_arch_report: Option<gate::ArchReport> = None;
+            let mut last_accept_outcome: Option<gate::AcceptanceOutcome> = None;
             let mut attempts_done: u32 = 0;
             let mut task_telemetry = Telemetry::default();
             let task_start = Instant::now();
@@ -1894,7 +2138,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 let task_audit = audit::audit_task(
                     &initial_before,
                     &after,
-                    &task.write_bounds,
+                    &effective_write_bounds,
                     &events_path,
                     &wt_dir,
                     &loaded.project_dir,
@@ -1902,7 +2146,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     Some(&task_temp_dir),
                 );
                 let (test_result, task_audit) = if should_skip_test_cmd(&task_audit) {
-                    if task.test_cmd.is_some() {
+                    if effective_test_cmd.is_some() {
                         log_line!(
                             quiet,
                             "Skipping test_cmd for '{}' because audit flagged UNSECURE.",
@@ -1910,7 +2154,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         );
                     }
                     (None, task_audit)
-                } else if let Some(ref test_cmd) = task.test_cmd {
+                } else if let Some(ref test_cmd) = effective_test_cmd {
                     log_line!(quiet, "Running test_cmd for '{}'...", task.name);
                     let tr = sandbox::run_powershell_cmd(
                         test_cmd,
@@ -1926,7 +2170,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     let re_audit = audit::audit_task(
                         &initial_before,
                         &after_test,
-                        &task.write_bounds,
+                        &effective_write_bounds,
                         &events_path,
                         &wt_dir,
                         &loaded.project_dir,
@@ -1939,7 +2183,82 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 };
                 let diff_stat = git::diff_stat(&tc.git, &wt_dir);
 
-                let analysis = classify_failure_kinds(&run_result, test_result.as_ref(), &task_audit);
+                let mut analysis = classify_failure_kinds(&run_result, test_result.as_ref(), &task_audit);
+                let mut protected_violated = false;
+                let mut accept_outcome: Option<gate::AcceptanceOutcome> = None;
+                let mut arch_report: Option<gate::ArchReport> = None;
+
+                if let Some(card) = task_card_opt {
+                    match gate::check_protected_paths(
+                        &tc.git,
+                        &wt_dir,
+                        &base_sha,
+                        &effective_test_files,
+                    ) {
+                        Ok(violations) if !violations.is_empty() => {
+                            protected_violated = true;
+                            if !analysis.kinds.contains(&"unsecure") {
+                                analysis.kinds.push("unsecure");
+                            }
+                            let list = violations
+                                .iter()
+                                .map(|v| format!("{} ({} {})", v.path, v.change, v.category))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            analysis.reasons.push(format!("protected path violated: {list}"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            protected_violated = true;
+                            if !analysis.kinds.contains(&"unsecure") {
+                                analysis.kinds.push("unsecure");
+                            }
+                            analysis.reasons.push(format!("protected path check failed: {e}"));
+                        }
+                    }
+
+                    if let Some(ref tr) = test_result {
+                        let ao = gate::evaluate_post_worker(&card.task_type, &card.accept, tr);
+                        if !ao.passed {
+                            if !analysis.kinds.contains(&"test_failed") {
+                                analysis.kinds.push("test_failed");
+                            }
+                            if let Some(ref r) = ao.reason {
+                                if !analysis.reasons.contains(r) {
+                                    analysis.reasons.push(r.clone());
+                                }
+                            }
+                        }
+                        accept_outcome = Some(ao);
+                    }
+
+                    if task_audit.secure && !protected_violated {
+                        match gate::check_architecture_worktree(
+                            &tc.git,
+                            &wt_dir,
+                            &base_sha,
+                            &card.allow,
+                            false,
+                        ) {
+                            Ok(ar) => {
+                                if ar.has_flags() {
+                                    if !analysis.kinds.contains(&"arch_violation") {
+                                        analysis.kinds.push("arch_violation");
+                                    }
+                                    analysis.reasons.extend(ar.flag_reasons());
+                                }
+                                arch_report = Some(ar);
+                            }
+                            Err(e) => {
+                                if !analysis.kinds.contains(&"arch_violation") {
+                                    analysis.kinds.push("arch_violation");
+                                }
+                                analysis.reasons.push(format!("architecture check failed: {e}"));
+                            }
+                        }
+                    }
+                }
+
                 let eligible = analysis.kinds.is_empty();
 
                 attempt_history.push(AttemptSummary {
@@ -1947,7 +2266,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     process: fmt_exit_pub(&run_result),
                     process_ok: run_result.success(),
                     worker_status: task_audit.worker_status.clone(),
-                    security: if task_audit.secure {
+                    security: if task_audit.secure && !protected_violated {
                         "SECURE".to_string()
                     } else {
                         "UNSECURE".to_string()
@@ -1974,8 +2293,70 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 last_ineligible_reason = analysis.reasons.join("; ");
                 last_run_result = run_result;
                 last_audit = task_audit;
+                if protected_violated {
+                    last_audit.secure = false;
+                }
                 last_test_result = test_result;
                 last_diff_stat = diff_stat;
+                last_arch_report = arch_report;
+                last_accept_outcome = accept_outcome;
+
+                if let Some(card) = task_card_opt {
+                    let security_or_protected = !last_audit.secure || protected_violated;
+                    match decide_delegated_retry_action(
+                        attempt,
+                        max_attempts,
+                        security_or_protected,
+                        &analysis.reasons,
+                    ) {
+                        DelegatedRetryDecision::Passed => {
+                            last_delegation_outcome = Some(DelegationOutcome::Passed);
+                            last_delegation_reasons.clear();
+                            break;
+                        }
+                        DelegatedRetryDecision::ReturnNoRetry(two_line) => {
+                            stopped_reason = Some(two_line.join(" | "));
+                            last_delegation_outcome = Some(DelegationOutcome::Returned);
+                            last_delegation_reasons = two_line;
+                            log_line!(
+                                quiet,
+                                "Stopping delegated task '{}' immediately: security violation.",
+                                task.name
+                            );
+                            break;
+                        }
+                        DelegatedRetryDecision::ReturnExhausted(two_line) => {
+                            stopped_reason = Some(two_line.join(" | "));
+                            last_delegation_outcome = Some(DelegationOutcome::Returned);
+                            last_delegation_reasons = two_line;
+                            break;
+                        }
+                        DelegatedRetryDecision::RetryFresh => {
+                            let diff_patch = git::diff_full(&tc.git, &wt_dir);
+                            let first_err = extract_first_failing_error(
+                                last_test_result.as_ref(),
+                                &analysis.reasons,
+                            );
+                            let fb_text = crate::redact::redact_secrets(
+                                &build_delegated_retry_feedback(card, &diff_patch, &first_err),
+                                &extra_secrets,
+                            );
+                            let next_attempt_dir = task_log_dir
+                                .join("attempts")
+                                .join(format!("attempt-{}", attempt + 1));
+                            fs::create_dir_all(&next_attempt_dir).map_err(|e| {
+                                format!("Failed to create {}: {e}", next_attempt_dir.display())
+                            })?;
+                            let fb_path = next_attempt_dir.join("feedback.txt");
+                            fs::write(&fb_path, fb_text).map_err(|e| {
+                                format!("Failed to write {}: {e}", fb_path.display())
+                            })?;
+                            // Delegated retries are ALWAYS fresh (no --continue).
+                            pending_feedback = Some((fb_path, false));
+                            continue;
+                        }
+                    }
+                }
 
                 if eligible {
                     break;
@@ -2007,7 +2388,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             &task.name,
                             attempt + 1,
                             max_attempts,
-                            &task.write_bounds,
+                            &effective_write_bounds,
                             &analysis,
                             &last_run_result,
                             last_test_result.as_ref(),
@@ -2060,8 +2441,67 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 last_eligible,
                 &last_ineligible_reason,
             );
-            let merge_failed = merge_outcome.as_ref().map(|m| m.failed).unwrap_or(false);
-            let merge_note = merge_outcome.map(|m| m.note);
+            let mut merge_failed = merge_outcome.as_ref().map(|m| m.failed).unwrap_or(false);
+            let mut merge_note = merge_outcome.map(|m| m.note);
+
+            // Step 2.4: commit PASSED delegated results to the task branch so `apply` can merge them.
+            if is_delegated && last_eligible && merge_note.is_none() {
+                let commit_msg = format!(
+                    "automationjob: {}/{} (run-{run_number})",
+                    loaded.name, task.name
+                );
+                match git::commit_worktree_changes(&tc.git, &wt_dir, &commit_msg) {
+                    Ok(true) => {
+                        merge_note = Some(format!(
+                            "Committed PASSED delegated result on '{task_branch}'."
+                        ));
+                    }
+                    Ok(false) => {
+                        merge_note = Some(format!(
+                            "PASSED delegated result on '{task_branch}' (no uncommitted changes)."
+                        ));
+                    }
+                    Err(e) => {
+                        merge_failed = true;
+                        last_delegation_outcome = Some(DelegationOutcome::Returned);
+                        last_delegation_reasons = format_two_line_reason(
+                            &format!("failed to commit PASSED result: {e}"),
+                            "branch left unmerged",
+                        );
+                        merge_note = Some(format!("Commit failed on '{task_branch}': {e}"));
+                    }
+                }
+            }
+
+            let delegation_receipt = last_delegation_outcome.map(|outcome| {
+                let api_note = last_arch_report
+                    .as_ref()
+                    .map(|ar| ar.public_api_note())
+                    .unwrap_or("public API unverified");
+                let unverified: Vec<&str> = last_arch_report
+                    .as_ref()
+                    .map(|ar| ar.unverified_names())
+                    .unwrap_or_default();
+                let (tp, tt) = last_accept_outcome
+                    .as_ref()
+                    .map(|ao| (ao.tests_passed, ao.tests_total))
+                    .unwrap_or((None, None));
+                handoff::format_receipt(&ReceiptInput {
+                    outcome,
+                    file_count: last_audit.changed_files.len(),
+                    tests_passed: tp,
+                    tests_total: tt,
+                    public_api_note: api_note,
+                    review_level: "full",
+                    reasons: &last_delegation_reasons,
+                    unverified_checks: &unverified,
+                    branch: (outcome == DelegationOutcome::Passed).then_some(task_branch.as_str()),
+                })
+            });
+            if let Some(ref receipt) = delegation_receipt {
+                log_line!(quiet, "Receipt:\n{receipt}");
+            }
+
             if let Some(ref note) = merge_note {
                 log_line!(quiet, "Dependency: {note}");
             }
@@ -2096,7 +2536,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 branch: task_branch,
                 base_ref,
                 worktree: wt_dir,
-                write_bounds: task.write_bounds.clone(),
+                write_bounds: effective_write_bounds,
                 depends_on: task.depends_on.clone(),
                 attempts: attempts_done,
                 attempt_history,
@@ -2116,8 +2556,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 diff_stat: last_diff_stat,
                 diff_patch,
                 commit_diff,
-                delegation_outcome: None,
-                delegation_receipt: None,
+                delegation_outcome: last_delegation_outcome,
+                delegation_receipt,
             });
             job_state.tasks_completed = task_records.len();
             job_state.touch();
@@ -2345,5 +2785,69 @@ mod tests {
             Some("UNSECURE results are never retried")
         );
         assert_eq!(never_retry_reason(&["worker_fail"]), None);
+    }
+
+    #[test]
+    fn delegated_retry_pass_on_retry() {
+        let fail_reasons = vec!["acceptance command failed (exit 101)".to_string()];
+        assert_eq!(
+            decide_delegated_retry_action(1, 2, false, &fail_reasons),
+            DelegatedRetryDecision::RetryFresh
+        );
+        assert_eq!(
+            decide_delegated_retry_action(2, 2, false, &[]),
+            DelegatedRetryDecision::Passed
+        );
+
+        let card = TaskCard {
+            task_type: "pattern_edit".to_string(),
+            goal: "Fix parser".to_string(),
+            symbols: vec!["parse".to_string()],
+            decisions: vec!["No new deps".to_string()],
+            write_bounds: vec!["src/parser.rs".to_string()],
+            accept: crate::task_card::AcceptSpec {
+                cmd: "cargo test parser".to_string(),
+                test_files: vec!["tests/parser_test.rs".to_string()],
+                supplied_tests: vec![],
+                cases: vec![],
+            },
+            allow: crate::task_card::AllowSpec::default(),
+        };
+        let fb = build_delegated_retry_feedback(&card, "+let x = 1;", "error[E0308]: mismatched types");
+        assert!(fb.contains("Fresh Retry (Attempt 2 of 2)"));
+        assert!(fb.contains("\"task_type\": \"pattern_edit\""));
+        assert!(fb.contains("+let x = 1;"));
+        assert!(fb.contains("error[E0308]: mismatched types"));
+    }
+
+    #[test]
+    fn delegated_retry_fail_on_retry_returns_two_line_reason() {
+        let fail_reasons = vec!["acceptance command failed (exit 101)".to_string()];
+        assert_eq!(
+            decide_delegated_retry_action(1, 2, false, &fail_reasons),
+            DelegatedRetryDecision::RetryFresh
+        );
+        match decide_delegated_retry_action(2, 2, false, &fail_reasons) {
+            DelegatedRetryDecision::ReturnExhausted(lines) => {
+                assert_eq!(lines.len(), 2);
+                assert!(lines[0].contains("exit 101"));
+                assert!(lines[1].contains("unmerged"));
+            }
+            other => panic!("expected ReturnExhausted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delegated_retry_security_violation_returns_immediately() {
+        let sec_reasons = vec!["protected path violated: Cargo.toml (modified manifest)".to_string()];
+        match decide_delegated_retry_action(1, 2, true, &sec_reasons) {
+            DelegatedRetryDecision::ReturnNoRetry(lines) => {
+                assert_eq!(lines.len(), 2);
+                assert!(lines[0].contains("security violation"));
+                assert!(lines[1].contains("no retry"));
+                assert!(lines[1].contains("unmerged"));
+            }
+            other => panic!("expected ReturnNoRetry, got {other:?}"),
+        }
     }
 }
