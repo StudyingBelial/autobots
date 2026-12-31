@@ -13,6 +13,93 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// --- delegation outcome & machine-only receipt (step 2.4) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DelegationOutcome {
+    #[serde(rename = "PASSED")]
+    Passed,
+    #[serde(rename = "RETURNED")]
+    Returned,
+    #[serde(rename = "NEEDS_DECISION")]
+    NeedsDecision,
+}
+
+impl DelegationOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Passed => "PASSED",
+            Self::Returned => "RETURNED",
+            Self::NeedsDecision => "NEEDS_DECISION",
+        }
+    }
+}
+
+pub struct ReceiptInput<'a> {
+    pub outcome: DelegationOutcome,
+    pub file_count: usize,
+    pub tests_passed: Option<u64>,
+    pub tests_total: Option<u64>,
+    pub public_api_note: &'a str,
+    pub review_level: &'a str,
+    pub reasons: &'a [String],
+    pub unverified_checks: &'a [&'a str],
+    pub branch: Option<&'a str>,
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// Format a compact receipt strictly from machine results (no worker prose).
+/// Guaranteed to be at most 5 lines.
+pub fn format_receipt(input: &ReceiptInput<'_>) -> String {
+    let files_part = if input.file_count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{} files", input.file_count)
+    };
+    let tests_part = match (input.tests_passed, input.tests_total) {
+        (Some(p), Some(t)) => format!("tests {p}/{t}"),
+        _ => "tests n/a".to_string(),
+    };
+    let api_note = if input.public_api_note.trim().is_empty() {
+        "public API unverified"
+    } else {
+        input.public_api_note.trim()
+    };
+    let review = if input.review_level.trim().is_empty() {
+        "full"
+    } else {
+        input.review_level.trim()
+    };
+
+    let mut lines = vec![format!(
+        "{} | {files_part} | {tests_part} | {api_note} | review: {review}",
+        input.outcome.as_str()
+    )];
+
+    for reason in input.reasons.iter().take(2) {
+        let cleaned = sanitize_single_line(reason);
+        if !cleaned.is_empty() && lines.len() < 5 {
+            lines.push(format!("reason: {cleaned}"));
+        }
+    }
+
+    if !input.unverified_checks.is_empty() && lines.len() < 5 {
+        lines.push(format!("unverified: {}", input.unverified_checks.join(", ")));
+    }
+
+    if let Some(branch) = input.branch.map(sanitize_single_line).filter(|b| !b.is_empty()) {
+        if lines.len() < 5 {
+            lines.push(format!("branch: {branch}"));
+        }
+    }
+
+    lines.truncate(5);
+    lines.join("\n")
+}
+
 // --- report data ---
 
 #[derive(Debug, Clone)]
@@ -50,6 +137,8 @@ pub struct TaskRecord {
     pub diff_stat: String,
     pub diff_patch: String,
     pub commit_diff: String,
+    pub delegation_outcome: Option<DelegationOutcome>,
+    pub delegation_receipt: Option<String>,
 }
 
 pub struct HandoffReport {
@@ -127,6 +216,10 @@ pub struct CompactTaskSummary {
     pub stopped_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_of_bounds_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +406,8 @@ fn build_compact_handoff(
             merge_failed: ts.merge_failed,
             stopped_reason: ts.stopped_reason.clone(),
             out_of_bounds_files: task.audit.out_of_bounds_files.clone(),
+            outcome: task.delegation_outcome.map(|o| o.as_str().to_string()),
+            receipt: task.delegation_receipt.clone(),
         });
     }
 
@@ -964,6 +1059,8 @@ mod tests {
             diff_stat: String::new(),
             diff_patch: String::new(),
             commit_diff: String::new(),
+            delegation_outcome: None,
+            delegation_receipt: None,
         };
 
         let retried_task = TaskRecord {
@@ -1069,6 +1166,8 @@ mod tests {
             diff_stat: "src/main.rs | 2 +-".to_string(),
             diff_patch: String::new(),
             commit_diff: String::new(),
+            delegation_outcome: None,
+            delegation_receipt: None,
         };
 
         let report = HandoffReport {
@@ -1191,6 +1290,8 @@ mod tests {
             diff_stat: String::new(),
             diff_patch: String::new(),
             commit_diff: String::new(),
+            delegation_outcome: None,
+            delegation_receipt: None,
         };
 
         let report = HandoffReport {
@@ -1222,5 +1323,59 @@ mod tests {
         assert_ne!(summary.exit_code, 0);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_receipt_matches_contract_and_caps_at_five_lines() {
+        let passed = format_receipt(&ReceiptInput {
+            outcome: DelegationOutcome::Passed,
+            file_count: 2,
+            tests_passed: Some(14),
+            tests_total: Some(14),
+            public_api_note: "no public API change",
+            review_level: "full",
+            reasons: &[],
+            unverified_checks: &[],
+            branch: None,
+        });
+        assert_eq!(
+            passed,
+            "PASSED | 2 files | tests 14/14 | no public API change | review: full"
+        );
+        assert_eq!(passed.lines().count(), 1);
+
+        let noisy_reasons = vec![
+            "first failure\nwith extra line".to_string(),
+            "second failure".to_string(),
+            "third failure should be dropped".to_string(),
+            "fourth failure should be dropped".to_string(),
+        ];
+        let returned = format_receipt(&ReceiptInput {
+            outcome: DelegationOutcome::Returned,
+            file_count: 1,
+            tests_passed: Some(1),
+            tests_total: Some(3),
+            public_api_note: "public API changed",
+            review_level: "full",
+            reasons: &noisy_reasons,
+            unverified_checks: &["module_links"],
+            branch: Some("task/demo/t1"),
+        });
+        assert!(returned.lines().count() <= 5, "receipt exceeded 5 lines: {returned}");
+        assert!(returned.starts_with("RETURNED | 1 file | tests 1/3 | public API changed | review: full"));
+        assert!(!returned.contains("third failure"));
+
+        // Needs decision variant serializes cleanly.
+        assert_eq!(
+            serde_json::to_string(&DelegationOutcome::NeedsDecision).unwrap(),
+            "\"NEEDS_DECISION\""
+        );
+
+        // Existing exit codes remain unchanged.
+        assert_eq!(exit_code_for_status("PASS"), 0);
+        assert_eq!(exit_code_for_status("ERROR"), 1);
+        assert_eq!(exit_code_for_status("FAIL"), 2);
+        assert_eq!(exit_code_for_status("UNSECURE"), 3);
+        assert_eq!(exit_code_for_status("SETUP_FAILED"), 4);
     }
 }

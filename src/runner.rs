@@ -1688,6 +1688,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             diff_stat: String::new(),
                             diff_patch: String::new(),
                             commit_diff: String::new(),
+                            delegation_outcome: None,
+                            delegation_receipt: None,
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -1755,6 +1757,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             diff_stat: String::new(),
                             diff_patch: String::new(),
                             commit_diff: String::new(),
+                            delegation_outcome: None,
+                            delegation_receipt: None,
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -2112,6 +2116,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 diff_stat: last_diff_stat,
                 diff_patch,
                 commit_diff,
+                delegation_outcome: None,
+                delegation_receipt: None,
             });
             job_state.tasks_completed = task_records.len();
             job_state.touch();
