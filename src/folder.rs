@@ -833,6 +833,16 @@ pub struct IssueState {
     #[serde(default)]
     pub local_only: bool,
     #[serde(default)]
+    pub ci_mode: bool,
+    #[serde(default)]
+    pub ci_target_branch: Option<String>,
+    #[serde(default)]
+    pub ci_head_sha: Option<String>,
+    #[serde(default)]
+    pub ci_pr_number: Option<u64>,
+    #[serde(default)]
+    pub ci_failing_cmd: Option<String>,
+    #[serde(default)]
     pub spent_usd: f64,
     #[serde(default)]
     pub unconfirmed_usd: f64,
@@ -860,6 +870,11 @@ impl IssueState {
             pr_number: None,
             published: false,
             local_only: false,
+            ci_mode: false,
+            ci_target_branch: None,
+            ci_head_sha: None,
+            ci_pr_number: None,
+            ci_failing_cmd: None,
             spent_usd: 0.0,
             unconfirmed_usd: 0.0,
             updated_at: Local::now().to_rfc3339(),

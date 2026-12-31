@@ -1,5 +1,6 @@
 mod agents;
 mod audit;
+mod ci;
 mod config;
 mod context;
 mod controller;
@@ -174,9 +175,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    Ci {
+        #[arg(long)]
+        pr: Option<String>,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     Drive {
-        #[arg(value_name = "ISSUE")]
-        issue: String,
+        #[arg(value_name = "ISSUE", required_unless_present = "ci")]
+        issue: Option<String>,
+        #[arg(long)]
+        ci: Option<String>,
         #[arg(long)]
         local: Option<PathBuf>,
         #[arg(long)]
@@ -1047,9 +1062,56 @@ fn resolve_repo_dir(repo: Option<&std::path::Path>) -> Result<PathBuf, String> {
     }
 }
 
+fn handle_ci_cli(
+    config_override: Option<&std::path::Path>,
+    pr: Option<String>,
+    run: Option<String>,
+    issue: Option<String>,
+    repo: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    let extra_secrets = config::resolve_config_path(config_override)
+        .and_then(|p| config::load_config(&p))
+        .map(|c| redact::extra_secrets_from_api_key(&c.model_api_key))
+        .unwrap_or_default();
+    let git_exe = deps::ensure_dependencies_ex(false, true)
+        .map(|t| t.git)
+        .unwrap_or_else(|_| PathBuf::from("git"));
+    let gh = ci::CliGhRunner::default();
+    let ctx = ci::resolve_ci_context(
+        &git_exe,
+        &gh,
+        &ci::CiQuery {
+            repo_dir,
+            pr,
+            run,
+            issue,
+            extra_secrets,
+        },
+    );
+    if json {
+        match serde_json::to_string_pretty(&ctx) {
+            Ok(s) => println!("{s}"),
+            Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+        }
+    } else {
+        println!("{}", ci::format_ci_context_text(&ctx));
+    }
+    if ctx.status == ci::CiStatus::Ok || ctx.status == ci::CiStatus::NoFailure {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn handle_drive_cli(
     config_override: Option<&std::path::Path>,
-    issue: &str,
+    issue: Option<&str>,
+    ci_ref: Option<&str>,
     local: Option<PathBuf>,
     repo: Option<&std::path::Path>,
     base_branch: Option<String>,
@@ -1069,21 +1131,66 @@ fn handle_drive_cli(
         Ok(t) => t,
         Err(e) => return emit_json_or_stderr(&e, json),
     };
+    let extra_secrets = redact::extra_secrets_from_api_key(&global_cfg.model_api_key);
+    let (resolved_issue_id, ci_context) = if let Some(target) = ci_ref {
+        let gh_runner = ci::CliGhRunner::default();
+        let (pr, run) = if target.contains("/actions/runs/")
+            || (target.chars().all(|c| c.is_ascii_digit()) && target.len() >= 8)
+        {
+            (None, Some(target.to_string()))
+        } else {
+            (Some(target.to_string()), None)
+        };
+        let ctx = ci::resolve_ci_context(
+            &tc.git,
+            &gh_runner,
+            &ci::CiQuery {
+                repo_dir: repo_dir.clone(),
+                pr,
+                run,
+                issue: issue.map(str::to_string),
+                extra_secrets: extra_secrets.clone(),
+            },
+        );
+        if ctx.status != ci::CiStatus::Ok {
+            let msg = format!(
+                "CI resolution returned {:?}: {}",
+                ctx.status,
+                ctx.message.as_deref().unwrap_or("cannot proceed")
+            );
+            return emit_json_or_stderr(&msg, json);
+        }
+        let id = if let Some(pr_num) = ctx.pr {
+            format!("ci-pr-{pr_num}")
+        } else if let Some(first) = ctx.failures.first() {
+            format!("ci-run-{}", first.run_id)
+        } else {
+            "ci-fix".to_string()
+        };
+        (id, Some(ctx))
+    } else {
+        let id = match issue {
+            Some(i) => i.to_string(),
+            None => return emit_json_or_stderr("Provide <ISSUE> or --ci <pr|run>.", json),
+        };
+        (id, None)
+    };
     let opts = controller::DriveOptions {
         repo: repo_dir.clone(),
-        issue_id: issue.to_string(),
+        issue_id: resolved_issue_id.clone(),
         local_issue_file: local.clone(),
         base_branch,
+        ci_context,
         confirm_config,
         interactive: !json,
         codegraph_bin: None,
-        extra_secrets: redact::extra_secrets_from_api_key(&global_cfg.model_api_key),
+        extra_secrets,
     };
     let mut caller = controller::PiModelCaller {
         invocation: deps::resolve_pi_invocation(&tc),
         pi_exe: tc.pi.clone(),
         cwd: repo_dir.clone(),
-        logs_dir: folder::issue_logs_dir(&repo_dir, issue),
+        logs_dir: folder::issue_logs_dir(&repo_dir, &resolved_issue_id),
         explicit_keys: std::collections::BTreeMap::new(),
         extra_secrets: opts.extra_secrets.clone(),
     };
@@ -1495,6 +1602,7 @@ fn main() -> ExitCode {
             | Some(Commands::Eval { json: true, .. })
             | Some(Commands::Compare { json: true, .. })
             | Some(Commands::Feedback { json: true, .. })
+            | Some(Commands::Ci { json: true, .. })
             | Some(Commands::Drive { json: true, .. })
             | Some(Commands::Approve { json: true, .. })
             | Some(Commands::Answer { json: true, .. })
@@ -1570,8 +1678,16 @@ fn main() -> ExitCode {
         Some(Commands::Check { dir, strict, json }) => {
             handle_check_cli(dir.as_deref(), strict, json)
         }
+        Some(Commands::Ci {
+            pr,
+            run,
+            issue,
+            repo,
+            json,
+        }) => handle_ci_cli(cli.config.as_deref(), pr, run, issue, repo.as_deref(), json),
         Some(Commands::Drive {
             issue,
+            ci,
             local,
             repo,
             base_branch,
@@ -1579,7 +1695,8 @@ fn main() -> ExitCode {
             json,
         }) => handle_drive_cli(
             cli.config.as_deref(),
-            &issue,
+            issue.as_deref(),
+            ci.as_deref(),
             local,
             repo.as_deref(),
             base_branch,
@@ -1993,6 +2110,7 @@ fn main() -> ExitCode {
                 }
                 Some(Commands::Init { .. })
                 | Some(Commands::Check { .. })
+                | Some(Commands::Ci { .. })
                 | Some(Commands::Drive { .. })
                 | Some(Commands::Approve { .. })
                 | Some(Commands::Answer { .. })

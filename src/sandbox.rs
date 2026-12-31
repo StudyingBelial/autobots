@@ -14,12 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
+    CloseHandle, SetHandleInformation, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, TRUE,
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, GetTokenInformation, TokenElevation,
     WinBuiltinAdministratorsSid, DISABLE_MAX_PRIVILEGE, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
     TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -404,6 +408,31 @@ struct SpawnSpec {
     abort_flag: Option<Arc<AtomicBool>>,
 }
 
+fn create_nul_stdin_handle() -> Option<HandleGuard> {
+    unsafe {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        let nul = to_wide_null(OsStr::new("NUL"));
+        let h = CreateFileW(
+            nul.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(HandleGuard(h))
+        }
+    }
+}
+
 fn spawn_restricted_and_capture(
     spec: &SpawnSpec,
     restricted_token: HANDLE,
@@ -430,6 +459,7 @@ fn spawn_restricted_and_capture(
             return Err(e);
         }
     };
+    let stdin_guard = create_nul_stdin_handle();
 
     let start = Instant::now();
     let job = JobGuard::new();
@@ -440,7 +470,10 @@ fn spawn_restricted_and_capture(
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = out_write;
     si.hStdError = err_write;
-    si.hStdInput = INVALID_HANDLE_VALUE;
+    si.hStdInput = stdin_guard
+        .as_ref()
+        .map(|g| g.0)
+        .unwrap_or(INVALID_HANDLE_VALUE);
 
     let ok = unsafe {
         CreateProcessAsUserW(
@@ -545,6 +578,15 @@ fn spawn_and_capture(
                     on_stderr_line.clone(),
                     extra_secrets,
                 ) {
+                    Ok(res)
+                        if res.exit_code == Some(0xC000_0142_u32 as i32)
+                            && res.stdout.trim().is_empty()
+                            && res.stderr.trim().is_empty() =>
+                    {
+                        eprintln!(
+                            "WARNING: Running elevated and restricted-token spawn hit STATUS_DLL_INIT_FAILED (0xC0000142); falling back to elevated parent token."
+                        );
+                    }
                     Ok(res) => return Ok(res),
                     Err(e) => {
                         eprintln!(

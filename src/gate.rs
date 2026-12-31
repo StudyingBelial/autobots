@@ -350,6 +350,19 @@ pub fn check_supplied_tests_fail_first_sandboxed(
     )
     .map_err(|e| format!("refused: precheck command failed to execute: {e}"))?;
 
+    match pre_res.exit_code {
+        None if !pre_res.timed_out => {
+            return Err("refused: precheck command exited without a status code".to_string());
+        }
+        Some(code) if (code as u32) >= 0xC000_0000 => {
+            return Err(format!(
+                "refused: precheck command crashed with NTSTATUS 0x{:08X}",
+                code as u32
+            ));
+        }
+        _ => {}
+    }
+
     evaluate_pre_worker(&card.task_type, &card.accept, &pre_res)
         .map_err(|e| format!("refused: {e}"))
 }
