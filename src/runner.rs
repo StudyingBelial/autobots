@@ -4,6 +4,7 @@ use crate::config::{
     effective_base_branch, effective_handoff_dir, effective_worktrees_root, load_config,
     resolve_config_path, sync_pi_models_json_ex, Config, DependencyMode,
 };
+use crate::context;
 use crate::deps;
 use crate::gate;
 use crate::git;
@@ -1960,6 +1961,16 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
             let initial_before = git::snapshot_worktree(&tc.git, &wt_dir)?;
             let base_sha = initial_before.head_sha.clone();
+
+            if is_delegated {
+                let idx_status = context::ensure_worktree_index(&wt_dir, None);
+                log_line!(
+                    quiet,
+                    "Worktree index for '{}': {}",
+                    task.name,
+                    idx_status.as_label()
+                );
+            }
 
             if pre_refusal_reasons.is_empty() {
                 if let Some(card) = task_card_opt {

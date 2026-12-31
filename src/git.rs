@@ -427,6 +427,12 @@ pub struct WorktreeSnapshot {
     pub changed_files: Vec<String>,
 }
 
+pub fn is_ignored_worktree_artifact(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_end_matches('/').to_ascii_lowercase();
+    trimmed == ".codegraph" || trimmed.starts_with(".codegraph/")
+}
+
 fn parse_porcelain_paths(raw: &str) -> Vec<String> {
     let mut files = Vec::new();
     for line in raw.lines() {
@@ -434,10 +440,13 @@ fn parse_porcelain_paths(raw: &str) -> Vec<String> {
             continue;
         }
         let body = &line[3..];
-        if let Some((_, new_path)) = body.split_once(" -> ") {
-            files.push(unquote_git_path(new_path));
+        let parsed = if let Some((_, new_path)) = body.split_once(" -> ") {
+            unquote_git_path(new_path)
         } else {
-            files.push(unquote_git_path(body));
+            unquote_git_path(body)
+        };
+        if !is_ignored_worktree_artifact(&parsed) {
+            files.push(parsed);
         }
     }
     files.sort();
@@ -748,5 +757,15 @@ mod tests {
         assert!(m1.note.contains("UNSECURE"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_ignores_codegraph_directory() {
+        let raw = "?? .codegraph/index.db\n?? .codegraph/\n M src/lib.rs\n";
+        assert_eq!(parse_porcelain_paths(raw), vec!["src/lib.rs".to_string()]);
+        assert!(is_ignored_worktree_artifact(".codegraph"));
+        assert!(is_ignored_worktree_artifact(".codegraph/index.sqlite"));
+        assert!(is_ignored_worktree_artifact("./.codegraph\\cache.json"));
+        assert!(!is_ignored_worktree_artifact("src/codegraph.rs"));
     }
 }
