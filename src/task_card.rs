@@ -23,11 +23,20 @@ pub struct TaskCard {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SuppliedTest {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptSpec {
     #[serde(default)]
     pub cmd: String,
     #[serde(default)]
     pub test_files: Vec<String>,
+    #[serde(default)]
+    pub supplied_tests: Vec<SuppliedTest>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +103,14 @@ pub fn normalize_task_card(card: &mut TaskCard) -> Result<(), String> {
         norm_tests.push(normalize_bound(tf)?);
     }
     card.accept.test_files = norm_tests;
+
+    for st in &mut card.accept.supplied_tests {
+        let p = normalize_bound(&st.path)?;
+        if p == "." {
+            return Err("supplied_tests entry path cannot be '.'.".to_string());
+        }
+        st.path = p;
+    }
     Ok(())
 }
 

@@ -3,6 +3,7 @@ mod audit;
 mod config;
 mod deps;
 mod eval;
+mod gate;
 mod git;
 mod handoff;
 mod history;

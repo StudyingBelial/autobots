@@ -156,6 +156,7 @@ mod tests {
             accept: AcceptSpec {
                 cmd: "cargo test parser".to_string(),
                 test_files: vec!["tests/parser_test.rs".to_string()],
+                supplied_tests: vec![],
             },
             allow: AllowSpec::default(),
         }
