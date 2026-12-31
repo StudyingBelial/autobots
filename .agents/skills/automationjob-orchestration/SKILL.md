@@ -13,7 +13,46 @@ description: >-
 
 Single unified skill for cold-orchestrating small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `automationjob`. Keep context light: read the focused reference file for the phase you are in instead of guessing schemas or rules.
 
-## Default Cold-Orchestration Loop (MCP)
+## Lean Delegation Loop (Default for Bounded Work)
+
+When running with `automationjob mcp --lean` (or calling the front-door tools in full mode), use the 3-tool loop:
+
+1. **Delegate**: Call `delegate(card, project_dir)` with a strict `TaskCard`. It returns `{ accepted: true, job_id, status_path }` or a one-line refusal.
+2. **End the turn immediately**: **Never poll** in a loop while the local worker runs. Reuse detached execution and completion callbacks (`on_complete`, `sentinel`, `webhook`, `notify`).
+3. **Read receipt & apply**: On wake/follow-up, call `result(job_id)` to get the compact machine-only receipt (max 5 lines).
+   - `PASSED`: review according to the receipt's review level, then call `apply(job_id)`. `apply` refuses dirty trees, `UNSECURE` runs, and conflicting moved bases without switching branches (and returns the branch name if it cannot merge safely).
+   - `RETURNED` / `NEEDS_DECISION`: **never repair a returned diff**. Leave the branch unmerged and redo returned work directly on the frontier (or escalate `NEEDS_DECISION` to the user).
+
+### When to Delegate
+
+Default: **keep work with the frontier** unless every check holds:
+- `task_type` is allowed: `boilerplate`, `lint_fix`, `tests_from_cases`, or `pattern_edit`.
+- There is a concrete machine check in `accept.cmd` (a zero-test filter fails the gate).
+- `write_bounds` lists explicit files/dirs within the limit (default: at most 3 files) and does **not** overlap `accept.test_files` or `accept.supplied_tests`.
+- No path matches the risk list (`auth`, `concurrency`, `migrations`, `sandbox`, `audit`).
+
+### How to Write a TaskCard
+
+`TaskCard` is strict (`deny_unknown_fields` — extra keys are refused):
+
+```json
+{
+  "task_type": "lint_fix",
+  "goal": "Clear unused-import warnings in parser.rs",
+  "symbols": ["parse_token"],
+  "decisions": ["No new modules"],
+  "write_bounds": ["src/parser.rs"],
+  "accept": { "cmd": "cargo test parser", "test_files": [] },
+  "allow": { "new_files": false, "new_dependency": false, "public_api_change": false }
+}
+```
+
+- Pass `project_dir` as a sibling argument to `delegate`, not inside `card`.
+- Keep `goal` and `decisions` short and concrete; the host builds the context packet automatically.
+- For `tests_from_cases`, list every required case in `accept.cases` so the gate verifies each case ran and passed.
+- For `lint_fix` or `accept.supplied_tests`, the acceptance check must fail before the worker starts and pass after.
+
+## Full Cold-Orchestration Loop (MCP)
 
 Use this 4-step loop so zero frontier tokens are burned while local `pi` executes:
 
@@ -52,6 +91,7 @@ Tasks can override `agent`, `provider`, `model`, `test_cmd`, `task_timeout_secs`
 
 ## Quick MCP Tool Index
 
+- Lean Front Door (`automationjob mcp --lean`): `delegate`, `result`, `apply`
 - Discovery: `automationjob_list_jobs`, `automationjob_list_agents`, `automationjob_health`, `automationjob_history`
 - Lifecycle: `automationjob_init_job`, `automationjob_validate_job`, `automationjob_run_job`, `automationjob_resume_job`, `automationjob_cancel`
 - Inspection: `automationjob_status`, `automationjob_get_handoff`, `automationjob_logs`, `automationjob_diff`
