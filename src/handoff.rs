@@ -51,9 +51,101 @@ fn sanitize_single_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ").trim().to_string()
 }
 
+pub const DEFAULT_MAX_RECEIPT_CHARS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextStep {
+    Rescope,
+    Escalate,
+    TakeOver,
+}
+
+impl NextStep {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rescope => "rescope",
+            Self::Escalate => "escalate",
+            Self::TakeOver => "take_over",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureReceiptInfo {
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_assertion: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_touched: Vec<String>,
+    pub next_step: NextStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_diff_path: Option<String>,
+}
+
+pub fn recommend_next_step(reason_code: &str, outcome: DelegationOutcome) -> NextStep {
+    if outcome == DelegationOutcome::NeedsDecision {
+        return NextStep::Rescope;
+    }
+    match reason_code {
+        "security_violation" => NextStep::TakeOver,
+        "precheck_refused" | "worker_blocked" | "needs_scope_expansion" | "zero_tests"
+        | "missing_test_case" => NextStep::Rescope,
+        "acceptance_test_failed" | "timeout" | "missing_status" | "arch_violation"
+        | "worker_process_error" => NextStep::Escalate,
+        _ => NextStep::TakeOver,
+    }
+}
+
+pub fn extract_failing_assertion(stdout: &str, stderr: &str) -> Option<String> {
+    let patterns = [
+        "assertion `left == right` failed",
+        "assertion failed",
+        "assertionerror",
+        "panicked at",
+        "expected:",
+        "expect(",
+        "error:",
+        "failed:",
+    ];
+    for stream in [stderr, stdout] {
+        for line in stream.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            if patterns.iter().any(|p| lower.contains(p)) {
+                return Some(cap_chars(t, 240));
+            }
+        }
+    }
+    None
+}
+
+fn cap_chars(s: &str, max_chars: usize) -> String {
+    let single = sanitize_single_line(s);
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let head: String = single.chars().take(keep).collect();
+    format!("{head}...")
+}
+
 /// Format a compact receipt strictly from machine results (no worker prose).
-/// Guaranteed to be at most 5 lines.
+/// Enforces `max_chars` (default 2,000) so receipts stay cheap for the frontier model.
 pub fn format_receipt(input: &ReceiptInput<'_>) -> String {
+    format_receipt_with_limit(input, None, DEFAULT_MAX_RECEIPT_CHARS)
+}
+
+pub fn format_receipt_with_limit(
+    input: &ReceiptInput<'_>,
+    failure_info: Option<&FailureReceiptInfo>,
+    max_chars: usize,
+) -> String {
     let files_part = if input.file_count == 1 {
         "1 file".to_string()
     } else {
@@ -79,10 +171,54 @@ pub fn format_receipt(input: &ReceiptInput<'_>) -> String {
         input.outcome.as_str()
     )];
 
-    for reason in input.reasons.iter().take(2) {
-        let cleaned = sanitize_single_line(reason);
-        if !cleaned.is_empty() && lines.len() < 5 {
-            lines.push(format!("reason: {cleaned}"));
+    if let Some(info) = failure_info {
+        lines.push(format!(
+            "code: {} | next: {}",
+            sanitize_single_line(&info.reason_code),
+            info.next_step.as_str()
+        ));
+        if let Some(ref assertion) = info.failing_assertion {
+            let cleaned = cap_chars(assertion, 240);
+            if !cleaned.is_empty() {
+                lines.push(format!("assertion: {cleaned}"));
+            }
+        }
+        if !info.files_touched.is_empty() {
+            let preview: Vec<String> = info
+                .files_touched
+                .iter()
+                .take(8)
+                .map(|f| sanitize_single_line(f))
+                .collect();
+            let more = if info.files_touched.len() > 8 {
+                format!(" (+{} more)", info.files_touched.len() - 8)
+            } else {
+                String::new()
+            };
+            lines.push(format!("files: {}{more}", preview.join(", ")));
+        }
+        let mut ptrs = Vec::new();
+        if let Some(ref lp) = info.logs_path {
+            let c = sanitize_single_line(lp);
+            if !c.is_empty() {
+                ptrs.push(format!("logs: {c}"));
+            }
+        }
+        if let Some(ref dp) = info.partial_diff_path {
+            let c = sanitize_single_line(dp);
+            if !c.is_empty() {
+                ptrs.push(format!("diff: {c}"));
+            }
+        }
+        if !ptrs.is_empty() {
+            lines.push(ptrs.join(" | "));
+        }
+    } else {
+        for reason in input.reasons.iter().take(2) {
+            let cleaned = sanitize_single_line(reason);
+            if !cleaned.is_empty() && lines.len() < 5 {
+                lines.push(format!("reason: {cleaned}"));
+            }
         }
     }
 
@@ -97,7 +233,17 @@ pub fn format_receipt(input: &ReceiptInput<'_>) -> String {
     }
 
     lines.truncate(5);
-    lines.join("\n")
+    let mut out = lines.join("\n");
+    let effective_max = max_chars.max(1);
+    if out.chars().count() > effective_max {
+        if effective_max <= 3 {
+            out = out.chars().take(effective_max).collect();
+        } else {
+            let head: String = out.chars().take(effective_max - 3).collect();
+            out = format!("{head}...");
+        }
+    }
+    out
 }
 
 // --- report data ---
@@ -139,6 +285,7 @@ pub struct TaskRecord {
     pub commit_diff: String,
     pub delegation_outcome: Option<DelegationOutcome>,
     pub delegation_receipt: Option<String>,
+    pub failure_info: Option<FailureReceiptInfo>,
 }
 
 pub struct HandoffReport {
@@ -220,6 +367,8 @@ pub struct CompactTaskSummary {
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_info: Option<FailureReceiptInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +557,7 @@ fn build_compact_handoff(
             out_of_bounds_files: task.audit.out_of_bounds_files.clone(),
             outcome: task.delegation_outcome.map(|o| o.as_str().to_string()),
             receipt: task.delegation_receipt.clone(),
+            failure_info: task.failure_info.clone(),
         });
     }
 
@@ -1061,6 +1211,7 @@ mod tests {
             commit_diff: String::new(),
             delegation_outcome: None,
             delegation_receipt: None,
+            failure_info: None,
         };
 
         let retried_task = TaskRecord {
@@ -1168,6 +1319,7 @@ mod tests {
             commit_diff: String::new(),
             delegation_outcome: None,
             delegation_receipt: None,
+            failure_info: None,
         };
 
         let report = HandoffReport {
@@ -1292,6 +1444,7 @@ mod tests {
             commit_diff: String::new(),
             delegation_outcome: None,
             delegation_receipt: None,
+            failure_info: None,
         };
 
         let report = HandoffReport {
@@ -1377,5 +1530,76 @@ mod tests {
         assert_eq!(exit_code_for_status("FAIL"), 2);
         assert_eq!(exit_code_for_status("UNSECURE"), 3);
         assert_eq!(exit_code_for_status("SETUP_FAILED"), 4);
+    }
+
+    #[test]
+    fn failure_receipt_includes_structured_fields_and_respects_char_limit() {
+        let info = FailureReceiptInfo {
+            reason_code: "acceptance_test_failed".to_string(),
+            failing_assertion: Some("assertion `left == right` failed: left=1 right=2".to_string()),
+            files_touched: vec!["src/parser.rs".to_string(), "src/lexer.rs".to_string()],
+            next_step: NextStep::Escalate,
+            logs_path: Some("C:/logs/demo/tasks/task".to_string()),
+            partial_diff_path: Some("C:/logs/demo/tasks/task/partial.diff".to_string()),
+        };
+        let receipt = format_receipt_with_limit(
+            &ReceiptInput {
+                outcome: DelegationOutcome::Returned,
+                file_count: 2,
+                tests_passed: Some(1),
+                tests_total: Some(2),
+                public_api_note: "no public API change",
+                review_level: "full",
+                reasons: &["test failed".to_string()],
+                unverified_checks: &[],
+                branch: None,
+            },
+            Some(&info),
+            2000,
+        );
+        assert!(receipt.contains("code: acceptance_test_failed | next: escalate"));
+        assert!(receipt.contains("assertion: assertion `left == right` failed"));
+        assert!(receipt.contains("files: src/parser.rs, src/lexer.rs"));
+        assert!(receipt.contains("logs: C:/logs/demo/tasks/task | diff: C:/logs/demo/tasks/task/partial.diff"));
+        assert!(receipt.chars().count() <= 2000);
+        assert!(receipt.lines().count() <= 5);
+
+        // Enforce strict configurable limit.
+        let capped = format_receipt_with_limit(
+            &ReceiptInput {
+                outcome: DelegationOutcome::Returned,
+                file_count: 1,
+                tests_passed: Some(0),
+                tests_total: Some(1),
+                public_api_note: "no public API change",
+                review_level: "full",
+                reasons: &[],
+                unverified_checks: &[],
+                branch: None,
+            },
+            Some(&info),
+            120,
+        );
+        assert!(capped.chars().count() <= 120);
+        assert!(capped.ends_with("..."));
+
+        assert_eq!(
+            recommend_next_step("security_violation", DelegationOutcome::Returned),
+            NextStep::TakeOver
+        );
+        assert_eq!(
+            recommend_next_step("needs_scope_expansion", DelegationOutcome::NeedsDecision),
+            NextStep::Rescope
+        );
+        assert_eq!(
+            recommend_next_step("acceptance_test_failed", DelegationOutcome::Returned),
+            NextStep::Escalate
+        );
+        assert!(extract_failing_assertion(
+            "running 1 test\ntest foo ... FAILED\n",
+            "thread 'foo' panicked at src/lib.rs:4:5:\nassertion failed: x == 2"
+        )
+        .unwrap()
+        .contains("panicked at"));
     }
 }

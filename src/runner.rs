@@ -1835,6 +1835,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             commit_diff: String::new(),
                             delegation_outcome: None,
                             delegation_receipt: None,
+                            failure_info: None,
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -1904,6 +1905,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             commit_diff: String::new(),
                             delegation_outcome: None,
                             delegation_receipt: None,
+                            failure_info: None,
                         });
                         job_state.tasks_completed = task_records.len();
                         job_state.touch();
@@ -2036,17 +2038,29 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     .as_ref()
                     .map(|d| d.receipt_label.as_str())
                     .unwrap_or("full");
-                let receipt = handoff::format_receipt(&ReceiptInput {
-                    outcome: DelegationOutcome::Returned,
-                    file_count: 0,
-                    tests_passed: None,
-                    tests_total: None,
-                    public_api_note: "no public API change",
-                    review_level: review_label,
-                    reasons: &pre_refusal_reasons,
-                    unverified_checks: &[],
-                    branch: Some(&task_branch),
-                });
+                let pre_failure_info = handoff::FailureReceiptInfo {
+                    reason_code: "precheck_refused".to_string(),
+                    failing_assertion: pre_refusal_reasons.first().cloned(),
+                    files_touched: Vec::new(),
+                    next_step: handoff::NextStep::Rescope,
+                    logs_path: Some(git::strip_win_prefix(&task_log_dir).to_string_lossy().to_string()),
+                    partial_diff_path: None,
+                };
+                let receipt = handoff::format_receipt_with_limit(
+                    &ReceiptInput {
+                        outcome: DelegationOutcome::Returned,
+                        file_count: 0,
+                        tests_passed: None,
+                        tests_total: None,
+                        public_api_note: "no public API change",
+                        review_level: review_label,
+                        reasons: &pre_refusal_reasons,
+                        unverified_checks: &[],
+                        branch: Some(&task_branch),
+                    },
+                    Some(&pre_failure_info),
+                    cfg.max_receipt_chars,
+                );
                 if let Some(card) = task_card_opt {
                     let level_str = review_decision
                         .as_ref()
@@ -2102,6 +2116,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     commit_diff: String::new(),
                     delegation_outcome: Some(DelegationOutcome::Returned),
                     delegation_receipt: Some(receipt),
+                    failure_info: Some(pre_failure_info),
                 });
                 job_state.tasks_completed = task_records.len();
                 job_state.touch();
@@ -2624,6 +2639,61 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 )
             });
 
+            let mut partial_diff_path: Option<String> = None;
+            if let Some(outcome) = last_delegation_outcome {
+                if outcome != DelegationOutcome::Passed {
+                    let pd = git::diff_full(&tc.git, &wt_dir);
+                    if !pd.trim().is_empty() {
+                        let pd_file = task_log_dir.join("partial.diff");
+                        let redacted = crate::redact::redact_secrets(&pd, &extra_secrets);
+                        if fs::write(&pd_file, redacted).is_ok() {
+                            partial_diff_path = Some(
+                                git::strip_win_prefix(&pd_file).to_string_lossy().to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let failure_info: Option<handoff::FailureReceiptInfo> = last_delegation_outcome
+                .filter(|o| *o != DelegationOutcome::Passed)
+                .map(|outcome| {
+                    let raw_reason = last_delegation_reasons
+                        .first()
+                        .cloned()
+                        .or_else(|| stopped_reason.clone())
+                        .or_else(|| (!last_audit.secure).then(|| "UNSECURE".to_string()))
+                        .unwrap_or_else(|| last_audit.worker_status.clone());
+                    let reason_code = if !last_audit.secure {
+                        "security_violation".to_string()
+                    } else if outcome == DelegationOutcome::NeedsDecision {
+                        "needs_scope_expansion".to_string()
+                    } else {
+                        telemetry::normalize_failure_cause(&raw_reason)
+                    };
+                    let failing_assertion = last_test_result
+                        .as_ref()
+                        .and_then(|tr| handoff::extract_failing_assertion(&tr.stdout, &tr.stderr))
+                        .or_else(|| {
+                            last_delegation_reasons
+                                .first()
+                                .map(|s| single_line_clean(s))
+                        });
+                    let next_step = handoff::recommend_next_step(&reason_code, outcome);
+                    handoff::FailureReceiptInfo {
+                        reason_code,
+                        failing_assertion,
+                        files_touched: last_audit.changed_files.clone(),
+                        next_step,
+                        logs_path: Some(
+                            git::strip_win_prefix(&task_log_dir)
+                                .to_string_lossy()
+                                .to_string(),
+                        ),
+                        partial_diff_path,
+                    }
+                });
+
             let delegation_receipt = last_delegation_outcome.map(|outcome| {
                 let api_note = last_arch_report
                     .as_ref()
@@ -2641,17 +2711,21 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     .as_ref()
                     .map(|d| d.receipt_label.as_str())
                     .unwrap_or("full");
-                handoff::format_receipt(&ReceiptInput {
-                    outcome,
-                    file_count: last_audit.changed_files.len(),
-                    tests_passed: tp,
-                    tests_total: tt,
-                    public_api_note: api_note,
-                    review_level: review_label,
-                    reasons: &last_delegation_reasons,
-                    unverified_checks: &unverified,
-                    branch: (outcome == DelegationOutcome::Passed).then_some(task_branch.as_str()),
-                })
+                handoff::format_receipt_with_limit(
+                    &ReceiptInput {
+                        outcome,
+                        file_count: last_audit.changed_files.len(),
+                        tests_passed: tp,
+                        tests_total: tt,
+                        public_api_note: api_note,
+                        review_level: review_label,
+                        reasons: &last_delegation_reasons,
+                        unverified_checks: &unverified,
+                        branch: (outcome == DelegationOutcome::Passed).then_some(task_branch.as_str()),
+                    },
+                    failure_info.as_ref(),
+                    cfg.max_receipt_chars,
+                )
             });
             if let Some(ref receipt) = delegation_receipt {
                 log_line!(quiet, "Receipt:\n{receipt}");
@@ -2881,6 +2955,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 commit_diff,
                 delegation_outcome: last_delegation_outcome,
                 delegation_receipt,
+                failure_info,
             });
             job_state.tasks_completed = task_records.len();
             job_state.touch();

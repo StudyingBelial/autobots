@@ -224,6 +224,10 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .as_ref()
             .map(|c| c.model_prices.clone())
             .unwrap_or_default(),
+        max_receipt_chars: existing
+            .as_ref()
+            .map(|c| c.max_receipt_chars)
+            .unwrap_or(2000),
         improve: existing.map(|c| c.improve).unwrap_or_default(),
     };
 

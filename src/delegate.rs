@@ -406,13 +406,43 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
         .find(|t| t.outcome.is_some())
         .or_else(|| compact.tasks.first());
 
-    let (outcome, receipt, branch) = match task {
+    let (outcome, receipt, branch, failure_info) = match task {
         Some(t) => {
             let outcome_str = t.outcome.clone().unwrap_or_else(|| {
                 if t.passed {
                     "PASSED".to_string()
                 } else {
                     "RETURNED".to_string()
+                }
+            });
+            let fi = t.failure_info.clone().or_else(|| {
+                if outcome_str == "PASSED" {
+                    None
+                } else {
+                    let raw_reason = t
+                        .stopped_reason
+                        .clone()
+                        .unwrap_or_else(|| t.worker_status.clone());
+                    let outcome_enum = match outcome_str.as_str() {
+                        "NEEDS_DECISION" => DelegationOutcome::NeedsDecision,
+                        _ => DelegationOutcome::Returned,
+                    };
+                    let code = if !t.security.eq_ignore_ascii_case("SECURE") {
+                        "security_violation".to_string()
+                    } else if outcome_enum == DelegationOutcome::NeedsDecision {
+                        "needs_scope_expansion".to_string()
+                    } else {
+                        crate::telemetry::normalize_failure_cause(&raw_reason)
+                    };
+                    let next_step = handoff::recommend_next_step(&code, outcome_enum);
+                    Some(handoff::FailureReceiptInfo {
+                        reason_code: code,
+                        failing_assertion: t.stopped_reason.clone(),
+                        files_touched: compact.changed_files.clone(),
+                        next_step,
+                        logs_path: Some(compact.log_dir.clone()).filter(|s| !s.is_empty()),
+                        partial_diff_path: None,
+                    })
                 }
             });
             let receipt_str = t.receipt.clone().unwrap_or_else(|| {
@@ -426,38 +456,63 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
                     .clone()
                     .into_iter()
                     .collect();
-                handoff::format_receipt(&ReceiptInput {
-                    outcome: outcome_enum,
-                    file_count: compact.changed_files.len(),
+                handoff::format_receipt_with_limit(
+                    &ReceiptInput {
+                        outcome: outcome_enum,
+                        file_count: compact.changed_files.len(),
+                        tests_passed: None,
+                        tests_total: None,
+                        public_api_note: "public API unverified",
+                        review_level: "full",
+                        reasons: &reasons,
+                        unverified_checks: &[],
+                        branch: (outcome_enum == DelegationOutcome::Passed).then_some(t.branch.as_str()),
+                    },
+                    fi.as_ref(),
+                    cfg.max_receipt_chars,
+                )
+            });
+            let receipt_capped = if receipt_str.chars().count() > cfg.max_receipt_chars.max(1) {
+                let lim = cfg.max_receipt_chars.max(1);
+                if lim <= 3 {
+                    receipt_str.chars().take(lim).collect()
+                } else {
+                    format!("{}...", receipt_str.chars().take(lim - 3).collect::<String>())
+                }
+            } else {
+                receipt_str
+            };
+            (outcome_str, receipt_capped, t.branch.clone(), fi)
+        }
+        None => {
+            let fi = handoff::FailureReceiptInfo {
+                reason_code: "no_task_recorded".to_string(),
+                failing_assertion: Some("no task recorded in handoff".to_string()),
+                files_touched: Vec::new(),
+                next_step: handoff::NextStep::TakeOver,
+                logs_path: Some(compact.log_dir.clone()).filter(|s| !s.is_empty()),
+                partial_diff_path: None,
+            };
+            let receipt_str = handoff::format_receipt_with_limit(
+                &ReceiptInput {
+                    outcome: DelegationOutcome::Returned,
+                    file_count: 0,
                     tests_passed: None,
                     tests_total: None,
                     public_api_note: "public API unverified",
                     review_level: "full",
-                    reasons: &reasons,
+                    reasons: &["no task recorded in handoff".to_string()],
                     unverified_checks: &[],
-                    branch: (outcome_enum == DelegationOutcome::Passed).then_some(t.branch.as_str()),
-                })
-            });
-            (outcome_str, receipt_str, t.branch.clone())
+                    branch: None,
+                },
+                Some(&fi),
+                cfg.max_receipt_chars,
+            );
+            ("RETURNED".to_string(), receipt_str, String::new(), Some(fi))
         }
-        None => (
-            "RETURNED".to_string(),
-            handoff::format_receipt(&ReceiptInput {
-                outcome: DelegationOutcome::Returned,
-                file_count: 0,
-                tests_passed: None,
-                tests_total: None,
-                public_api_note: "public API unverified",
-                review_level: "full",
-                reasons: &["no task recorded in handoff".to_string()],
-                unverified_checks: &[],
-                branch: None,
-            }),
-            String::new(),
-        ),
     };
 
-    let resp = json!({
+    let mut resp = json!({
         "job_id": compact.job_id,
         "state": "finished",
         "overall_status": compact.overall_status,
@@ -465,6 +520,22 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
         "receipt": receipt,
         "branch": branch,
     });
+    if let Some(ref fi) = failure_info {
+        resp["reason_code"] = json!(fi.reason_code);
+        resp["next_step"] = json!(fi.next_step.as_str());
+        if let Some(ref a) = fi.failing_assertion {
+            resp["failing_assertion"] = json!(a);
+        }
+        if !fi.files_touched.is_empty() {
+            resp["files_touched"] = json!(fi.files_touched);
+        }
+        if let Some(ref lp) = fi.logs_path {
+            resp["logs_path"] = json!(lp);
+        }
+        if let Some(ref dp) = fi.partial_diff_path {
+            resp["partial_diff_path"] = json!(dp);
+        }
+    }
     let summary_opt = read_run_summary(Path::new(&state.log_dir)).ok();
     let (worker_model, wt, wi, wo, est_cost) = match summary_opt.as_ref() {
         Some(s) => {

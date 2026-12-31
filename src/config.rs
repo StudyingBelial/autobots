@@ -232,6 +232,12 @@ pub struct Config {
     pub improve: ImproveConfig,
     #[serde(default)]
     pub model_prices: BTreeMap<String, ModelPrice>,
+    #[serde(default = "default_max_receipt_chars")]
+    pub max_receipt_chars: usize,
+}
+
+fn default_max_receipt_chars() -> usize {
+    2000
 }
 
 impl Config {
@@ -291,6 +297,7 @@ impl Default for Config {
             trust: TrustConfig::default(),
             improve: ImproveConfig::default(),
             model_prices: BTreeMap::new(),
+            max_receipt_chars: default_max_receipt_chars(),
         }
     }
 }
@@ -1053,6 +1060,7 @@ mod tests {
             trust: TrustConfig::default(),
             improve: ImproveConfig::default(),
             model_prices: BTreeMap::new(),
+            max_receipt_chars: default_max_receipt_chars(),
         }
     }
 

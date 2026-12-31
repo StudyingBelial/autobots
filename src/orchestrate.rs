@@ -2143,6 +2143,7 @@ mod tests {
             trust: crate::config::TrustConfig::default(),
             improve: crate::config::ImproveConfig::default(),
             model_prices: std::collections::BTreeMap::new(),
+            max_receipt_chars: 2000,
         };
         cfg.base_branch = "main".to_string();
 
