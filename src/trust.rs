@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, TrustConfig};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -162,6 +162,112 @@ pub fn find_task_type_for_job(path: &Path, job_id: &str) -> Result<Option<String
     Ok(None)
 }
 
+// --- earned review level (step 5.2) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewLevel {
+    Full,
+    Sampled,
+}
+
+impl ReviewLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Sampled => "sampled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDecision {
+    pub level: ReviewLevel,
+    pub consecutive_accepted: usize,
+    pub requires_review: bool,
+    pub receipt_label: String,
+}
+
+/// Evaluate review level for `task_type` from ledger entries using configurable defaults.
+/// - Every task type starts at `full`.
+/// - After `promote_after_accepted` consecutive `accepted` verdicts, moves to `sampled`.
+/// - One `rejected` or `fixed_later` immediately demotes back to `full`.
+/// - In `sampled` mode, 1 in `sample_every` runs requires review, plus every risk flag.
+pub fn evaluate_review_decision(
+    entries: &[LedgerEntry],
+    task_type: &str,
+    risk_flag: bool,
+    cfg: &TrustConfig,
+) -> ReviewDecision {
+    let target = task_type.trim();
+    let promote_at = cfg.promote_after_accepted;
+    let sample_every = cfg.sample_every.max(1);
+
+    let mut level = ReviewLevel::Full;
+    let mut consecutive_accepted = 0usize;
+    let mut runs_in_sampled = 0usize;
+
+    for entry in entries {
+        match entry {
+            LedgerEntry::Feedback(fb) if fb.task_type.trim().eq_ignore_ascii_case(target) => {
+                match fb.verdict {
+                    FeedbackVerdict::Accepted => {
+                        consecutive_accepted += 1;
+                        if promote_at > 0
+                            && level == ReviewLevel::Full
+                            && consecutive_accepted >= promote_at
+                        {
+                            level = ReviewLevel::Sampled;
+                            runs_in_sampled = 0;
+                        }
+                    }
+                    FeedbackVerdict::Rejected | FeedbackVerdict::FixedLater => {
+                        consecutive_accepted = 0;
+                        level = ReviewLevel::Full;
+                        runs_in_sampled = 0;
+                    }
+                }
+            }
+            LedgerEntry::Run(r) if r.task_type.trim().eq_ignore_ascii_case(target) => {
+                if level == ReviewLevel::Sampled {
+                    runs_in_sampled += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (requires_review, receipt_label) = match level {
+        ReviewLevel::Full => (true, "full".to_string()),
+        ReviewLevel::Sampled => {
+            if risk_flag {
+                (true, "sampled (review: risk)".to_string())
+            } else if runs_in_sampled % sample_every == 0 {
+                (true, "sampled (review)".to_string())
+            } else {
+                (false, "sampled".to_string())
+            }
+        }
+    };
+
+    ReviewDecision {
+        level,
+        consecutive_accepted,
+        requires_review,
+        receipt_label,
+    }
+}
+
+pub fn compute_review_decision(
+    ledger_path: &Path,
+    task_type: &str,
+    risk_flag: bool,
+    cfg: &TrustConfig,
+) -> ReviewDecision {
+    let entries = load_entries(ledger_path).unwrap_or_default();
+    evaluate_review_decision(&entries, task_type, risk_flag, cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +345,122 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mk_feedback(task_type: &str, verdict: FeedbackVerdict) -> LedgerEntry {
+        LedgerEntry::Feedback(FeedbackLedgerEntry {
+            timestamp: "2026-01-01 00:00:00".to_string(),
+            job_id: "j__run-1".to_string(),
+            task_type: task_type.to_string(),
+            verdict,
+        })
+    }
+
+    fn mk_run(task_type: &str) -> LedgerEntry {
+        LedgerEntry::Run(RunLedgerEntry {
+            timestamp: "2026-01-01 00:00:00".to_string(),
+            job_id: "j__run-1".to_string(),
+            task_name: "task".to_string(),
+            task_type: task_type.to_string(),
+            model: "local".to_string(),
+            outcome: "PASSED".to_string(),
+            retries: 0,
+            worker_tokens: 100,
+            receipt_size: 40,
+            risk_flag: false,
+            review_level: "sampled".to_string(),
+        })
+    }
+
+    #[test]
+    fn review_level_promotes_after_20_accepted_and_demotes_on_rejection() {
+        let cfg = TrustConfig::default();
+        assert_eq!(cfg.promote_after_accepted, 20);
+        assert_eq!(cfg.sample_every, 5);
+
+        // Starts at full.
+        let d0 = evaluate_review_decision(&[], "lint_fix", false, &cfg);
+        assert_eq!(d0.level, ReviewLevel::Full);
+        assert!(d0.requires_review);
+        assert_eq!(d0.receipt_label, "full");
+
+        // 19 accepted stays full.
+        let mut entries: Vec<LedgerEntry> = (0..19)
+            .map(|_| mk_feedback("lint_fix", FeedbackVerdict::Accepted))
+            .collect();
+        let d19 = evaluate_review_decision(&entries, "lint_fix", false, &cfg);
+        assert_eq!(d19.level, ReviewLevel::Full);
+        assert_eq!(d19.consecutive_accepted, 19);
+
+        // 20th accepted promotes to sampled.
+        entries.push(mk_feedback("lint_fix", FeedbackVerdict::Accepted));
+        let d20 = evaluate_review_decision(&entries, "lint_fix", false, &cfg);
+        assert_eq!(d20.level, ReviewLevel::Sampled);
+        assert_eq!(d20.consecutive_accepted, 20);
+        assert!(d20.receipt_label.starts_with("sampled"));
+
+        // Per-type isolation: boilerplate is still full.
+        let other = evaluate_review_decision(&entries, "boilerplate", false, &cfg);
+        assert_eq!(other.level, ReviewLevel::Full);
+
+        // One rejected demotes immediately back to full.
+        let mut with_reject = entries.clone();
+        with_reject.push(mk_feedback("lint_fix", FeedbackVerdict::Rejected));
+        let d_rej = evaluate_review_decision(&with_reject, "lint_fix", false, &cfg);
+        assert_eq!(d_rej.level, ReviewLevel::Full);
+        assert_eq!(d_rej.consecutive_accepted, 0);
+        assert!(d_rej.requires_review);
+
+        // One fixed_later also demotes immediately back to full.
+        let mut with_fix = entries;
+        with_fix.push(mk_feedback("lint_fix", FeedbackVerdict::FixedLater));
+        let d_fix = evaluate_review_decision(&with_fix, "lint_fix", false, &cfg);
+        assert_eq!(d_fix.level, ReviewLevel::Full);
+        assert_eq!(d_fix.consecutive_accepted, 0);
+        assert!(d_fix.requires_review);
+    }
+
+    #[test]
+    fn review_level_sampling_risk_override_and_custom_thresholds() {
+        let cfg = TrustConfig {
+            promote_after_accepted: 2,
+            sample_every: 5,
+        };
+        let mut entries = vec![
+            mk_feedback("pattern_edit", FeedbackVerdict::Accepted),
+            mk_feedback("pattern_edit", FeedbackVerdict::Accepted),
+        ];
+
+        // Risk flag always requires review even in sampled mode.
+        let risk = evaluate_review_decision(&entries, "pattern_edit", true, &cfg);
+        assert_eq!(risk.level, ReviewLevel::Sampled);
+        assert!(risk.requires_review);
+        assert_eq!(risk.receipt_label, "sampled (review: risk)");
+
+        // 1 in 5 sampling across subsequent runs.
+        let mut hits = 0usize;
+        for _ in 0..5 {
+            let d = evaluate_review_decision(&entries, "pattern_edit", false, &cfg);
+            assert_eq!(d.level, ReviewLevel::Sampled);
+            if d.requires_review {
+                hits += 1;
+            }
+            entries.push(mk_run("pattern_edit"));
+        }
+        assert_eq!(hits, 1);
+
+        // Receipt visibly displays the review level.
+        let receipt = crate::handoff::format_receipt(&crate::handoff::ReceiptInput {
+            outcome: crate::handoff::DelegationOutcome::Passed,
+            file_count: 1,
+            tests_passed: Some(3),
+            tests_total: Some(3),
+            public_api_note: "no public API change",
+            review_level: &risk.receipt_label,
+            reasons: &[],
+            unverified_checks: &[],
+            branch: Some("task/demo/t1"),
+        });
+        assert!(receipt.contains("review: sampled (review: risk)"));
     }
 }

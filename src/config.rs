@@ -26,6 +26,31 @@ pub struct AgentProfile {
     pub skills: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustConfig {
+    #[serde(default = "default_promote_after")]
+    pub promote_after_accepted: usize,
+    #[serde(default = "default_sample_every")]
+    pub sample_every: usize,
+}
+
+fn default_promote_after() -> usize {
+    20
+}
+
+fn default_sample_every() -> usize {
+    5
+}
+
+impl Default for TrustConfig {
+    fn default() -> Self {
+        Self {
+            promote_after_accepted: default_promote_after(),
+            sample_every: default_sample_every(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_provider")]
@@ -82,6 +107,8 @@ pub struct Config {
     pub notify_on_complete: bool,
     #[serde(default = "default_agent_profiles")]
     pub agent_profiles: BTreeMap<String, AgentProfile>,
+    #[serde(default)]
+    pub trust: TrustConfig,
 }
 
 fn default_provider() -> String {
@@ -839,6 +866,7 @@ mod tests {
             webhook_url: String::new(),
             notify_on_complete: false,
             agent_profiles: default_agent_profiles(),
+            trust: TrustConfig::default(),
         }
     }
 

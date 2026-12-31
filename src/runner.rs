@@ -2024,18 +2024,34 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             }
 
             if !pre_refusal_reasons.is_empty() {
+                let review_decision = task_card_opt.map(|card| {
+                    trust::compute_review_decision(
+                        &trust::ledger_path(cfg),
+                        &card.task_type,
+                        false,
+                        &cfg.trust,
+                    )
+                });
+                let review_label = review_decision
+                    .as_ref()
+                    .map(|d| d.receipt_label.as_str())
+                    .unwrap_or("full");
                 let receipt = handoff::format_receipt(&ReceiptInput {
                     outcome: DelegationOutcome::Returned,
                     file_count: 0,
                     tests_passed: None,
                     tests_total: None,
                     public_api_note: "no public API change",
-                    review_level: "full",
+                    review_level: review_label,
                     reasons: &pre_refusal_reasons,
                     unverified_checks: &[],
                     branch: Some(&task_branch),
                 });
                 if let Some(card) = task_card_opt {
+                    let level_str = review_decision
+                        .as_ref()
+                        .map(|d| d.level.as_str().to_string())
+                        .unwrap_or_else(|| "full".to_string());
                     let _ = trust::append_run(
                         &trust::ledger_path(cfg),
                         trust::RunLedgerEntry {
@@ -2049,7 +2065,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             worker_tokens: 0,
                             receipt_size: receipt.len(),
                             risk_flag: false,
-                            review_level: "full".to_string(),
+                            review_level: level_str,
                         },
                     );
                 }
@@ -2594,6 +2610,20 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 }
             }
 
+            let risk_flag = !last_audit.secure
+                || last_arch_report
+                    .as_ref()
+                    .map(|ar| ar.has_flags() || ar.requires_frontier_review)
+                    .unwrap_or(false);
+            let review_decision = task_card_opt.map(|card| {
+                trust::compute_review_decision(
+                    &trust::ledger_path(cfg),
+                    &card.task_type,
+                    risk_flag,
+                    &cfg.trust,
+                )
+            });
+
             let delegation_receipt = last_delegation_outcome.map(|outcome| {
                 let api_note = last_arch_report
                     .as_ref()
@@ -2607,13 +2637,17 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     .as_ref()
                     .map(|ao| (ao.tests_passed, ao.tests_total))
                     .unwrap_or((None, None));
+                let review_label = review_decision
+                    .as_ref()
+                    .map(|d| d.receipt_label.as_str())
+                    .unwrap_or("full");
                 handoff::format_receipt(&ReceiptInput {
                     outcome,
                     file_count: last_audit.changed_files.len(),
                     tests_passed: tp,
                     tests_total: tt,
                     public_api_note: api_note,
-                    review_level: "full",
+                    review_level: review_label,
                     reasons: &last_delegation_reasons,
                     unverified_checks: &unverified,
                     branch: (outcome == DelegationOutcome::Passed).then_some(task_branch.as_str()),
@@ -2638,11 +2672,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             if let (Some(card), Some(outcome), Some(ref receipt)) =
                 (task_card_opt, last_delegation_outcome, &delegation_receipt)
             {
-                let risk_flag = !last_audit.secure
-                    || last_arch_report
-                        .as_ref()
-                        .map(|ar| ar.has_flags() || ar.requires_frontier_review)
-                        .unwrap_or(false);
+                let level_str = review_decision
+                    .as_ref()
+                    .map(|d| d.level.as_str().to_string())
+                    .unwrap_or_else(|| "full".to_string());
                 let _ = trust::append_run(
                     &trust::ledger_path(cfg),
                     trust::RunLedgerEntry {
@@ -2656,7 +2689,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         worker_tokens: task_telemetry.total_tokens,
                         receipt_size: receipt.len(),
                         risk_flag,
-                        review_level: "full".to_string(),
+                        review_level: level_str,
                     },
                 );
             }
