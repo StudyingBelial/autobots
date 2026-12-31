@@ -6,6 +6,7 @@ use crate::config::{
 };
 use crate::context;
 use crate::deps;
+use crate::folder;
 use crate::gate;
 use crate::git;
 use crate::handoff::{self, fmt_exit_pub, DelegationOutcome, HandoffReport, ReceiptInput, StageRecord, TaskRecord};
@@ -1975,12 +1976,25 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 );
             }
 
+            let base_access_res =
+                folder::load_access_config_from_commit(&tc.git, &loaded.project_dir, &base_sha);
+            let base_access_opt = match &base_access_res {
+                Ok(opt) => opt.as_ref(),
+                Err(e) => {
+                    pre_refusal_reasons.push(format!(
+                        "refused: failed to load .autobots/access.json from base commit: {e}"
+                    ));
+                    None
+                }
+            };
+
             if pre_refusal_reasons.is_empty() {
                 if let Some(card) = task_card_opt {
-                    match context::build_context_packet(
+                    match context::build_context_packet_with_access(
                         &wt_dir,
                         card,
                         &context::ContextConfig::default(),
+                        base_access_opt,
                     ) {
                         Ok(packet) => {
                             let packet_path = task_log_dir.join("context_packet.md");
@@ -2278,12 +2292,17 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 let mut arch_report: Option<gate::ArchReport> = None;
 
                 if let Some(card) = task_card_opt {
-                    match gate::check_protected_paths(
-                        &tc.git,
-                        &wt_dir,
-                        &base_sha,
-                        &effective_test_files,
-                    ) {
+                    let protected_res = match &base_access_res {
+                        Ok(opt) => gate::check_protected_paths_with_access(
+                            &tc.git,
+                            &wt_dir,
+                            &base_sha,
+                            &effective_test_files,
+                            opt.as_ref(),
+                        ),
+                        Err(e) => Err(format!("failed to load .autobots/access.json from base commit: {e}")),
+                    };
+                    match protected_res {
                         Ok(violations) if !violations.is_empty() => {
                             protected_violated = true;
                             if !analysis.kinds.contains(&"unsecure") {

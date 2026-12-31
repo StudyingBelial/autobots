@@ -5,6 +5,7 @@ mod context;
 mod delegate;
 mod deps;
 mod eval;
+mod folder;
 mod gate;
 mod git;
 mod handoff;
@@ -155,6 +156,16 @@ enum Commands {
         no_continue_session: bool,
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        repo: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Check {
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
         #[arg(long)]
         json: bool,
     },
@@ -909,6 +920,60 @@ fn handle_init_cli(
     Ok(())
 }
 
+fn handle_init_repo_cli(
+    target_dir: &std::path::Path,
+    json: bool,
+) -> Result<(), String> {
+    let report = folder::init_folder(target_dir)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Initialized .autobots/ in {}", report.repo_root);
+        for p in &report.created {
+            println!("  created: {p}");
+        }
+        for p in &report.skipped {
+            println!("  skipped: {p} (already exists)");
+        }
+        if report.gitignore_updated {
+            println!("  updated: .gitignore (+{})", folder::GITIGNORE_ENTRY);
+        }
+    }
+    Ok(())
+}
+
+fn handle_check_cli(
+    dir: Option<&std::path::Path>,
+    strict: bool,
+    json: bool,
+) -> ExitCode {
+    let target = match dir {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => return emit_json_or_stderr(&format!("Failed to get current dir: {e}"), json),
+        },
+    };
+    let report = folder::check_folder(&target);
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+        }
+    } else {
+        folder::print_check_report(&report);
+    }
+    let strict_fail = strict && !report.stale_knowledge.is_empty();
+    if report.ok && !strict_fail {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn handle_validate_cli(
     config_override: Option<&std::path::Path>,
     job_input: Option<&str>,
@@ -1107,6 +1172,7 @@ fn main() -> ExitCode {
         Some(Commands::Run { json: true, .. })
             | Some(Commands::Resume { json: true, .. })
             | Some(Commands::Init { json: true, .. })
+            | Some(Commands::Check { json: true, .. })
             | Some(Commands::Validate { json: true, .. })
             | Some(Commands::Status { json: true, .. })
             | Some(Commands::Cancel { json: true, .. })
@@ -1140,30 +1206,56 @@ fn main() -> ExitCode {
             dependency_mode,
             no_continue_session,
             force,
+            repo,
             json,
-        }) => match handle_init_cli(
-            cli.config.as_deref(),
-            name,
-            project,
-            tasks,
-            spec,
-            out_dir,
-            agent,
-            branch,
-            handoff,
-            setup_cmd,
-            test_cmd,
-            timeout,
-            max_retries,
-            stop_on,
-            dependency_mode,
-            no_continue_session,
-            force,
-            json,
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => emit_json_or_stderr(&err, json),
-        },
+        }) => {
+            let res = if repo {
+                let target = if let Some(p) = project.as_deref() {
+                    PathBuf::from(p)
+                } else if let Some(d) = out_dir {
+                    d
+                } else {
+                    match std::env::current_dir() {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return emit_json_or_stderr(
+                                &format!("Failed to get current dir: {e}"),
+                                json,
+                            )
+                        }
+                    }
+                };
+                handle_init_repo_cli(&target, json)
+            } else {
+                handle_init_cli(
+                    cli.config.as_deref(),
+                    name,
+                    project,
+                    tasks,
+                    spec,
+                    out_dir,
+                    agent,
+                    branch,
+                    handoff,
+                    setup_cmd,
+                    test_cmd,
+                    timeout,
+                    max_retries,
+                    stop_on,
+                    dependency_mode,
+                    no_continue_session,
+                    force,
+                    json,
+                )
+            };
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => emit_json_or_stderr(&err, json),
+            }
+        }
+        Some(Commands::Check { dir, strict, json }) => {
+            handle_check_cli(dir.as_deref(), strict, json)
+        }
         Some(Commands::Validate {
             job_pos,
             job,
@@ -1544,6 +1636,7 @@ fn main() -> ExitCode {
                     handle_config_cli(cli.config.as_deref(), action)
                 }
                 Some(Commands::Init { .. })
+                | Some(Commands::Check { .. })
                 | Some(Commands::Validate { .. })
                 | Some(Commands::Status { .. })
                 | Some(Commands::Cancel { .. })

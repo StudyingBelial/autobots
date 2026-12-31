@@ -1,3 +1,4 @@
+use crate::folder::AccessConfig;
 use crate::git;
 use crate::sandbox::{self, RunResult};
 use crate::task_card::{AcceptSpec, AllowSpec, SuppliedTest, TaskCard};
@@ -397,7 +398,16 @@ pub fn check_test_write_overlap(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn classify_protected_path(rel_path: &str, accept_test_files: &[String]) -> Option<&'static str> {
+    classify_protected_path_with_access(rel_path, accept_test_files, None)
+}
+
+pub fn classify_protected_path_with_access(
+    rel_path: &str,
+    accept_test_files: &[String],
+    access: Option<&AccessConfig>,
+) -> Option<&'static str> {
     let norm = norm_rel(rel_path);
     if norm.is_empty() {
         return None;
@@ -410,7 +420,7 @@ pub fn classify_protected_path(rel_path: &str, accept_test_files: &[String]) -> 
 
     let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
 
-    // Gate & autobots config.
+    // Gate & autobots config (always read-only to workers).
     if norm.starts_with(".autobots/")
         || norm == ".autobots"
         || norm.starts_with(".codegraph/")
@@ -418,6 +428,16 @@ pub fn classify_protected_path(rel_path: &str, accept_test_files: &[String]) -> 
         || matches!(file_name, "gate.json" | "gate.toml" | "task_card.json")
     {
         return Some("gate_config");
+    }
+
+    // Repo access.json hidden and readonly rules (read from base commit).
+    if let Some(acc) = access {
+        if acc.is_hidden(&norm) {
+            return Some("hidden");
+        }
+        if acc.is_readonly(&norm) {
+            return Some("readonly");
+        }
     }
 
     // CI files.
@@ -535,6 +555,16 @@ pub fn check_protected_paths(
     base_sha: &str,
     accept_test_files: &[String],
 ) -> Result<Vec<ProtectedViolation>, String> {
+    check_protected_paths_with_access(git_exe, wt_dir, base_sha, accept_test_files, None)
+}
+
+pub fn check_protected_paths_with_access(
+    git_exe: &Path,
+    wt_dir: &Path,
+    base_sha: &str,
+    accept_test_files: &[String],
+    access: Option<&AccessConfig>,
+) -> Result<Vec<ProtectedViolation>, String> {
     let mut violations = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -563,7 +593,7 @@ pub fn check_protected_paths(
         if status.starts_with('R') && parts.len() >= 3 {
             let old_path = parts[1].replace('\\', "/");
             let new_path = parts[2].replace('\\', "/");
-            if let Some(cat) = classify_protected_path(&old_path, accept_test_files) {
+            if let Some(cat) = classify_protected_path_with_access(&old_path, accept_test_files, access) {
                 let key = format!("R:{old_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -573,7 +603,7 @@ pub fn check_protected_paths(
                     });
                 }
             }
-            if let Some(cat) = classify_protected_path(&new_path, accept_test_files) {
+            if let Some(cat) = classify_protected_path_with_access(&new_path, accept_test_files, access) {
                 let key = format!("R:{new_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -585,7 +615,7 @@ pub fn check_protected_paths(
             }
         } else if status.starts_with('C') && parts.len() >= 3 {
             let new_path = parts[2].replace('\\', "/");
-            if let Some(cat) = classify_protected_path(&new_path, accept_test_files) {
+            if let Some(cat) = classify_protected_path_with_access(&new_path, accept_test_files, access) {
                 let key = format!("C:{new_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -604,7 +634,7 @@ pub fn check_protected_paths(
                 Some('T') => "type_changed",
                 _ => "changed",
             };
-            if let Some(cat) = classify_protected_path(&path, accept_test_files) {
+            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access) {
                 let key = format!("{change}:{path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -629,7 +659,7 @@ pub fn check_protected_paths(
             if path.is_empty() {
                 continue;
             }
-            if let Some(cat) = classify_protected_path(&path, accept_test_files) {
+            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access) {
                 let key = format!("untracked:{path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -1456,6 +1486,40 @@ mod tests {
             let orig = fs::read_to_string(&full).unwrap();
             fs::write(&full, format!("{orig}# tampered\n")).unwrap();
             let v = check_protected_paths(&git_exe, &dir, &base, &tests).unwrap();
+            assert!(
+                v.iter().any(|x| x.path == rel && x.category == expected_cat),
+                "expected violation for {rel} ({expected_cat}), got {v:?}"
+            );
+            fs::write(&full, orig).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autobots_hidden_and_readonly_paths_fail_gate() {
+        let (dir, git_exe) = make_temp_repo("access-gate");
+        fs::create_dir_all(dir.join(".autobots")).unwrap();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::create_dir_all(dir.join("migrations")).unwrap();
+        fs::write(dir.join(".autobots/project.json"), "{}\n").unwrap();
+        fs::write(dir.join("vendor/lib.rs"), "pub fn v() {}\n").unwrap();
+        fs::write(dir.join("migrations/001.sql"), "CREATE TABLE t (id INT);\n").unwrap();
+        fs::write(dir.join(".env"), "FOO=bar\n").unwrap();
+        assert!(git::git_cmd(&git_exe, &dir, &["add", "-A"]).unwrap().success);
+        assert!(git::git_cmd(&git_exe, &dir, &["commit", "-m", "add access targets"]).unwrap().success);
+        let base = head_sha(&git_exe, &dir);
+        let access = AccessConfig::default();
+
+        for (rel, expected_cat) in [
+            (".autobots/project.json", "gate_config"),
+            ("vendor/lib.rs", "hidden"),
+            (".env", "hidden"),
+            ("migrations/001.sql", "readonly"),
+        ] {
+            let full = dir.join(rel);
+            let orig = fs::read_to_string(&full).unwrap();
+            fs::write(&full, format!("{orig}# edited\n")).unwrap();
+            let v = check_protected_paths_with_access(&git_exe, &dir, &base, &[], Some(&access)).unwrap();
             assert!(
                 v.iter().any(|x| x.path == rel && x.category == expected_cat),
                 "expected violation for {rel} ({expected_cat}), got {v:?}"

@@ -1,3 +1,4 @@
+use crate::folder::AccessConfig;
 use crate::job::normalize_bound;
 use crate::policy::{self, PolicyConfig};
 use crate::task_card::TaskCard;
@@ -84,7 +85,12 @@ fn is_source_file(path: &Path) -> bool {
     )
 }
 
-fn collect_worktree_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_worktree_files(
+    root: &Path,
+    dir: &Path,
+    access: Option<&AccessConfig>,
+    out: &mut Vec<PathBuf>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -93,9 +99,13 @@ fn collect_worktree_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     paths.sort();
     for p in paths {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rel = to_rel_slash(root, &p);
+        if access.is_some_and(|a| a.is_hidden(&rel)) {
+            continue;
+        }
         if p.is_dir() {
             if !should_skip_dir(name) {
-                collect_worktree_files(root, &p, out);
+                collect_worktree_files(root, &p, access, out);
             }
         } else if p.is_file() {
             out.push(p);
@@ -167,12 +177,20 @@ fn extract_snippet(lines: &[&str], start_idx: usize, max_lines: usize) -> String
 /// Finds definitions of `symbol` strictly inside `wt_dir`, ignoring `.codegraph/` and `.git/`.
 /// Results are sorted deterministically by `(path, line)`.
 pub fn find_symbol_in_worktree(wt_dir: &Path, symbol: &str) -> Vec<SymbolHit> {
+    find_symbol_in_worktree_with_access(wt_dir, symbol, None)
+}
+
+pub fn find_symbol_in_worktree_with_access(
+    wt_dir: &Path,
+    symbol: &str,
+    access: Option<&AccessConfig>,
+) -> Vec<SymbolHit> {
     let symbol = symbol.trim();
     if symbol.is_empty() {
         return Vec::new();
     }
     let mut files = Vec::new();
-    collect_worktree_files(wt_dir, wt_dir, &mut files);
+    collect_worktree_files(wt_dir, wt_dir, access, &mut files);
 
     let mut hits = Vec::new();
     for path in files {
@@ -275,7 +293,16 @@ fn is_test_path(rel: &str) -> bool {
         || file_name.contains(".spec.")
 }
 
+#[allow(dead_code)]
 pub fn find_caller_signatures(wt_dir: &Path, symbols: &[String]) -> Vec<CallerSignature> {
+    find_caller_signatures_with_access(wt_dir, symbols, None)
+}
+
+pub fn find_caller_signatures_with_access(
+    wt_dir: &Path,
+    symbols: &[String],
+    access: Option<&AccessConfig>,
+) -> Vec<CallerSignature> {
     let mut clean_symbols: Vec<&str> = symbols
         .iter()
         .map(|s| s.trim())
@@ -288,7 +315,7 @@ pub fn find_caller_signatures(wt_dir: &Path, symbols: &[String]) -> Vec<CallerSi
     }
 
     let mut files = Vec::new();
-    collect_worktree_files(wt_dir, wt_dir, &mut files);
+    collect_worktree_files(wt_dir, wt_dir, access, &mut files);
 
     let mut callers = Vec::new();
     let mut seen = BTreeSet::new();
@@ -337,7 +364,16 @@ pub fn find_caller_signatures(wt_dir: &Path, symbols: &[String]) -> Vec<CallerSi
     callers
 }
 
+#[allow(dead_code)]
 pub fn find_affected_tests(wt_dir: &Path, card: &TaskCard) -> Vec<String> {
+    find_affected_tests_with_access(wt_dir, card, None)
+}
+
+pub fn find_affected_tests_with_access(
+    wt_dir: &Path,
+    card: &TaskCard,
+    access: Option<&AccessConfig>,
+) -> Vec<String> {
     let mut tests = BTreeSet::new();
     for tf in &card.accept.test_files {
         let t = tf.trim().replace('\\', "/");
@@ -360,7 +396,7 @@ pub fn find_affected_tests(wt_dir: &Path, card: &TaskCard) -> Vec<String> {
         .collect();
     if !symbols.is_empty() {
         let mut files = Vec::new();
-        collect_worktree_files(wt_dir, wt_dir, &mut files);
+        collect_worktree_files(wt_dir, wt_dir, access, &mut files);
         for path in files {
             let rel = to_rel_slash(wt_dir, &path);
             if !is_test_path(&rel) {
@@ -408,6 +444,15 @@ pub fn build_context_packet(
     card: &TaskCard,
     cfg: &ContextConfig,
 ) -> Result<ContextPacket, String> {
+    build_context_packet_with_access(wt_dir, card, cfg, None)
+}
+
+pub fn build_context_packet_with_access(
+    wt_dir: &Path,
+    card: &TaskCard,
+    cfg: &ContextConfig,
+    access: Option<&AccessConfig>,
+) -> Result<ContextPacket, String> {
     let mut sorted_symbols: Vec<String> = card
         .symbols
         .iter()
@@ -420,7 +465,7 @@ pub fn build_context_packet(
     let mut symbol_sources = Vec::new();
     let mut seen_hits = BTreeSet::new();
     for sym in &sorted_symbols {
-        for hit in find_symbol_in_worktree(wt_dir, sym) {
+        for hit in find_symbol_in_worktree_with_access(wt_dir, sym, access) {
             if seen_hits.insert((hit.path.clone(), hit.line)) {
                 symbol_sources.push(hit);
             }
@@ -428,8 +473,8 @@ pub fn build_context_packet(
     }
     symbol_sources.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
 
-    let caller_signatures = find_caller_signatures(wt_dir, &sorted_symbols);
-    let affected_tests = find_affected_tests(wt_dir, card);
+    let caller_signatures = find_caller_signatures_with_access(wt_dir, &sorted_symbols, access);
+    let affected_tests = find_affected_tests_with_access(wt_dir, card, access);
     let conventions = load_project_conventions(wt_dir);
 
     let mut sorted_bounds = card.write_bounds.clone();
@@ -1017,6 +1062,32 @@ mod tests {
         // Verify read-only: suggestions respect max_suggestions.
         let s3 = suggest_companion_files(&loaded, &["src/parser.rs".to_string()], 1);
         assert_eq!(s3, vec!["src/lexer.rs".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_paths_are_excluded_from_context_packet() {
+        let dir = make_temp_dir("hidden-access");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn target_fn() -> i32 { 1 }\n").unwrap();
+        fs::write(dir.join("vendor/dep.rs"), "pub fn target_fn() -> i32 { 2 }\n").unwrap();
+
+        let mut card = sample_card();
+        card.symbols = vec!["target_fn".to_string()];
+        let access = AccessConfig::default();
+
+        let packet = build_context_packet_with_access(
+            &dir,
+            &card,
+            &ContextConfig::default(),
+            Some(&access),
+        )
+        .unwrap();
+        assert_eq!(packet.symbol_sources.len(), 1);
+        assert_eq!(packet.symbol_sources[0].path, "src/lib.rs");
+        assert!(!packet.markdown.contains("vendor/dep.rs"));
 
         let _ = fs::remove_dir_all(&dir);
     }
