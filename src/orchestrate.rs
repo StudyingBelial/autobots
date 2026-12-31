@@ -13,13 +13,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -31,26 +36,64 @@ const STILL_ACTIVE: u32 = 259;
 
 // --- atomic persistence ---
 
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Atomically replace `path` with `content` in a single OS operation (no remove-then-rename).
+pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
     }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("status.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+    {
+        let mut file = File::create(&tmp)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp.display()))?;
+        if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed to write temp file {}: {e}", tmp.display()));
+        }
+    }
+
+    let tmp_w = to_wide_null(&tmp);
+    let dst_w = to_wide_null(path);
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Failed to atomically replace {} with {}: {err}",
+            path.display(),
+            tmp.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let content = serde_json::to_string_pretty(value)
         .map_err(|e| format!("Failed to serialize JSON for {}: {e}", path.display()))?;
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("json")
-    ));
-    fs::write(&tmp, format!("{content}\n"))
-        .map_err(|e| format!("Failed to write temp file {}: {e}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed to move {} to {}: {e}", tmp.display(), path.display())
-    })
+    write_bytes_atomic(path, format!("{content}\n").as_bytes())
 }
 
 // --- inline spec & scaffolding ---
@@ -2271,6 +2314,31 @@ mod tests {
         assert_eq!(cancelled.state, "cancelled");
         assert_eq!(cancelled.overall_status.as_deref(), Some("CANCELLED"));
         assert!(cancelled.finished_at.is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_without_leaving_tmp_files() {
+        let base = temp_dir("atomic_replace");
+        let status_path = base.join("status.json");
+
+        for i in 0..10u32 {
+            let mut st = JobState::new("demo", &base.join("job"), 1, &base, 10);
+            st.tasks_completed = i as usize;
+            st.state = if i == 9 { "finished" } else { "running" }.to_string();
+            write_json_atomic(&status_path, &st).unwrap();
+            let raw = fs::read_to_string(&status_path).unwrap();
+            let parsed: JobState = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.tasks_completed, i as usize);
+        }
+
+        let entries: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["status.json".to_string()]);
 
         let _ = fs::remove_dir_all(&base);
     }
