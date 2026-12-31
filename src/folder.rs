@@ -60,6 +60,10 @@ pub fn lock_path(repo_root: &Path) -> PathBuf {
     local_dir(repo_root).join("lock")
 }
 
+pub fn trusted_config_path(repo_root: &Path) -> PathBuf {
+    local_dir(repo_root).join("trusted_config.json")
+}
+
 pub fn local_issues_dir(repo_root: &Path) -> PathBuf {
     local_dir(repo_root).join("issues")
 }
@@ -188,6 +192,14 @@ fn default_max_minutes() -> u32 {
     120
 }
 
+fn default_max_output_tokens() -> u64 {
+    16_384
+}
+
+fn default_max_turns() -> u32 {
+    40
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectModels {
@@ -222,6 +234,10 @@ pub struct ProjectLimits {
     pub max_retries: u32,
     #[serde(default = "default_max_minutes")]
     pub max_minutes: u32,
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: u64,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: u32,
 }
 
 impl Default for ProjectLimits {
@@ -230,6 +246,8 @@ impl Default for ProjectLimits {
             budget_usd: default_budget_usd(),
             max_retries: default_max_retries(),
             max_minutes: default_max_minutes(),
+            max_output_tokens: default_max_output_tokens(),
+            max_turns: default_max_turns(),
         }
     }
 }
@@ -476,7 +494,7 @@ pub fn load_access_config(path: &Path) -> Result<AccessConfig, String> {
 
 // --- trusted base-commit reads ---
 
-fn read_file_from_commit(
+pub fn read_file_from_commit(
     git_exe: &Path,
     repo: &Path,
     commit_ref: &str,
@@ -792,31 +810,61 @@ pub enum TaskStatus {
 pub struct IssueState {
     pub status: IssueStatus,
     #[serde(default)]
+    pub previous_status: Option<IssueStatus>,
+    #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub question: Option<String>,
+    #[serde(default)]
+    pub question_id: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
     pub base_commit: Option<String>,
     #[serde(default)]
+    pub test_commit: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub published: bool,
+    #[serde(default)]
+    pub local_only: bool,
+    #[serde(default)]
     pub spent_usd: f64,
+    #[serde(default)]
+    pub unconfirmed_usd: f64,
     pub updated_at: String,
     #[serde(default)]
     pub tasks: BTreeMap<String, TaskStatus>,
+    #[serde(default)]
+    pub depends_on: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub attempt_counts: BTreeMap<String, u32>,
 }
 
 impl IssueState {
     pub fn new(status: IssueStatus) -> Self {
         Self {
             status,
+            previous_status: None,
             reason: None,
             question: None,
+            question_id: None,
             branch: None,
             base_commit: None,
+            test_commit: None,
+            pr_url: None,
+            pr_number: None,
+            published: false,
+            local_only: false,
             spent_usd: 0.0,
+            unconfirmed_usd: 0.0,
             updated_at: Local::now().to_rfc3339(),
             tasks: BTreeMap::new(),
+            depends_on: BTreeMap::new(),
+            attempt_counts: BTreeMap::new(),
         }
     }
 
@@ -871,6 +919,26 @@ pub fn append_issue_event(
     let line = serde_json::to_string(event_json)
         .map_err(|e| format!("Failed to serialize event: {e}"))?;
     append_redacted_line(&path, &line, extra_secrets)
+}
+
+pub fn load_issue_events(repo: &Path, issue_id: &str) -> Result<Vec<serde_json::Value>, String> {
+    let path = issue_events_path(repo, issue_id);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let mut events = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON in {} line {}: {e}", path.display(), idx + 1))?;
+        events.push(val);
+    }
+    Ok(events)
 }
 
 /// Load all local issue states excluding `merged` issues.

@@ -2,6 +2,7 @@ mod agents;
 mod audit;
 mod config;
 mod context;
+mod controller;
 mod delegate;
 mod deps;
 mod eval;
@@ -166,6 +167,56 @@ enum Commands {
         dir: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Drive {
+        #[arg(value_name = "ISSUE")]
+        issue: String,
+        #[arg(long)]
+        local: Option<PathBuf>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        base_branch: Option<String>,
+        #[arg(long)]
+        confirm_config: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Approve {
+        #[arg(value_name = "ISSUE")]
+        issue: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Answer {
+        #[arg(value_name = "ISSUE")]
+        issue: String,
+        #[arg(value_name = "QUESTION_ID")]
+        question_id: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        #[arg(value_name = "ISSUE")]
+        issue: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Close {
+        #[arg(value_name = "ISSUE")]
+        issue: String,
+        #[arg(long)]
+        repo: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -945,6 +996,209 @@ fn handle_init_repo_cli(
     Ok(())
 }
 
+fn resolve_repo_dir(repo: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    match repo {
+        Some(p) => Ok(p.to_path_buf()),
+        None => std::env::current_dir().map_err(|e| format!("Failed to get current dir: {e}")),
+    }
+}
+
+fn handle_drive_cli(
+    config_override: Option<&std::path::Path>,
+    issue: &str,
+    local: Option<PathBuf>,
+    repo: Option<&std::path::Path>,
+    base_branch: Option<String>,
+    confirm_config: bool,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    let global_cfg = match config::resolve_config_path(config_override)
+        .and_then(|p| config::load_config(&p))
+    {
+        Ok(c) => c,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    let tc = match deps::ensure_dependencies_ex(false, true) {
+        Ok(t) => t,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    let opts = controller::DriveOptions {
+        repo: repo_dir.clone(),
+        issue_id: issue.to_string(),
+        local_issue_file: local.clone(),
+        base_branch,
+        confirm_config,
+        interactive: !json,
+        codegraph_bin: None,
+        extra_secrets: redact::extra_secrets_from_api_key(&global_cfg.model_api_key),
+    };
+    let mut caller = controller::PiModelCaller {
+        invocation: deps::resolve_pi_invocation(&tc),
+        pi_exe: tc.pi.clone(),
+        cwd: repo_dir.clone(),
+        logs_dir: folder::issue_logs_dir(&repo_dir, issue),
+        explicit_keys: std::collections::BTreeMap::new(),
+        extra_secrets: opts.extra_secrets.clone(),
+    };
+    let gh_cli = controller::CliGitHubClient {
+        git_exe: tc.git.clone(),
+        gh_exe: PathBuf::from("gh"),
+    };
+    let gh_local = controller::LocalOnlyGitHubClient;
+    let gh: &dyn controller::GitHubClient = if local.is_some() { &gh_local } else { &gh_cli };
+    match controller::drive_issue_with_deps(&opts, &global_cfg, &tc.git, gh, &mut caller) {
+        Ok(rep) => {
+            if json {
+                match serde_json::to_string_pretty(&rep) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+                }
+            } else {
+                println!("Issue #{} -> {:?}", rep.issue_id, rep.status);
+                if let Some(ref b) = rep.branch {
+                    println!("  branch: {b}");
+                }
+                if let Some(ref tc_sha) = rep.test_commit {
+                    println!("  test_commit: {tc_sha}");
+                }
+                if let Some(ref qid) = rep.question_id {
+                    println!("  question ({qid}): {}", rep.question.as_deref().unwrap_or(""));
+                }
+                if let Some(ref diff) = rep.test_diff {
+                    if !diff.trim().is_empty() {
+                        println!("\n{diff}");
+                    }
+                }
+                println!("  spent_usd: ${:.4} (unconfirmed: ${:.4})", rep.spent_usd, rep.unconfirmed_usd);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_json_or_stderr(&e, json),
+    }
+}
+
+fn handle_approve_cli(
+    issue: &str,
+    repo: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    match controller::approve_issue(&repo_dir, issue, std::path::Path::new("git"), &[]) {
+        Ok(rec) => {
+            if json {
+                match serde_json::to_string_pretty(&rec) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+                }
+            } else {
+                println!("Approved issue #{issue} (test_commit={}).", rec.test_commit);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_json_or_stderr(&e, json),
+    }
+}
+
+fn handle_answer_cli(
+    issue: &str,
+    question_id: &str,
+    file: &std::path::Path,
+    repo: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    match controller::answer_issue(&repo_dir, issue, question_id, file, &[]) {
+        Ok(state) => {
+            if json {
+                match serde_json::to_string_pretty(&state) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+                }
+            } else {
+                println!("Recorded answer for #{issue} ({question_id}) -> {:?}.", state.status);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_json_or_stderr(&e, json),
+    }
+}
+
+fn handle_show_cli(
+    issue: &str,
+    repo: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    match controller::show_issue(&repo_dir, issue, std::path::Path::new("git")) {
+        Ok(rep) => {
+            if json {
+                match serde_json::to_string_pretty(&rep) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+                }
+            } else {
+                println!("Issue #{}: {:?}", rep.issue_id, rep.state.status);
+                if let Some(ref qid) = rep.state.question_id {
+                    println!("  open_question ({qid}): {}", rep.state.question.as_deref().unwrap_or(""));
+                }
+                if let Some(ref r) = rep.state.reason {
+                    println!("  reason: {r}");
+                }
+                if let Some(ref err) = rep.approval_error {
+                    println!("  approval: INVALID ({err})");
+                } else if rep.approval_valid == Some(true) {
+                    println!("  approval: valid");
+                }
+                println!("  spent_usd: ${:.4} (unconfirmed: ${:.4})", rep.state.spent_usd, rep.state.unconfirmed_usd);
+                println!("  events: {}", rep.events_count);
+                for (task, status) in &rep.state.tasks {
+                    println!("  task {task}: {status:?}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_json_or_stderr(&e, json),
+    }
+}
+
+fn handle_close_cli(
+    issue: &str,
+    repo: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let repo_dir = match resolve_repo_dir(repo) {
+        Ok(d) => d,
+        Err(e) => return emit_json_or_stderr(&e, json),
+    };
+    match controller::close_issue(&repo_dir, issue, &[]) {
+        Ok(state) => {
+            if json {
+                match serde_json::to_string_pretty(&state) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => return emit_json_or_stderr(&e.to_string(), true),
+                }
+            } else {
+                println!("Closed issue #{issue} -> {:?}.", state.status);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_json_or_stderr(&e, json),
+    }
+}
+
 fn handle_check_cli(
     dir: Option<&std::path::Path>,
     strict: bool,
@@ -1186,6 +1440,11 @@ fn main() -> ExitCode {
             | Some(Commands::Eval { json: true, .. })
             | Some(Commands::Compare { json: true, .. })
             | Some(Commands::Feedback { json: true, .. })
+            | Some(Commands::Drive { json: true, .. })
+            | Some(Commands::Approve { json: true, .. })
+            | Some(Commands::Answer { json: true, .. })
+            | Some(Commands::Show { json: true, .. })
+            | Some(Commands::Close { json: true, .. })
     );
 
     match cli.command {
@@ -1255,6 +1514,38 @@ fn main() -> ExitCode {
         }
         Some(Commands::Check { dir, strict, json }) => {
             handle_check_cli(dir.as_deref(), strict, json)
+        }
+        Some(Commands::Drive {
+            issue,
+            local,
+            repo,
+            base_branch,
+            confirm_config,
+            json,
+        }) => handle_drive_cli(
+            cli.config.as_deref(),
+            &issue,
+            local,
+            repo.as_deref(),
+            base_branch,
+            confirm_config,
+            json,
+        ),
+        Some(Commands::Approve { issue, repo, json }) => {
+            handle_approve_cli(&issue, repo.as_deref(), json)
+        }
+        Some(Commands::Answer {
+            issue,
+            question_id,
+            file,
+            repo,
+            json,
+        }) => handle_answer_cli(&issue, &question_id, &file, repo.as_deref(), json),
+        Some(Commands::Show { issue, repo, json }) => {
+            handle_show_cli(&issue, repo.as_deref(), json)
+        }
+        Some(Commands::Close { issue, repo, json }) => {
+            handle_close_cli(&issue, repo.as_deref(), json)
         }
         Some(Commands::Validate {
             job_pos,
@@ -1637,6 +1928,11 @@ fn main() -> ExitCode {
                 }
                 Some(Commands::Init { .. })
                 | Some(Commands::Check { .. })
+                | Some(Commands::Drive { .. })
+                | Some(Commands::Approve { .. })
+                | Some(Commands::Answer { .. })
+                | Some(Commands::Show { .. })
+                | Some(Commands::Close { .. })
                 | Some(Commands::Validate { .. })
                 | Some(Commands::Status { .. })
                 | Some(Commands::Cancel { .. })

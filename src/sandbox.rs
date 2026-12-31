@@ -9,6 +9,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -392,6 +393,8 @@ struct SpawnSpec {
     args: Vec<String>,
     cwd: PathBuf,
     task_temp_dir: Option<PathBuf>,
+    env_overrides: BTreeMap<String, String>,
+    abort_flag: Option<Arc<AtomicBool>>,
 }
 
 fn spawn_restricted_and_capture(
@@ -404,7 +407,10 @@ fn spawn_restricted_and_capture(
     on_stderr_line: Option<LineCallback>,
     extra_secrets: &[String],
 ) -> Result<RunResult, String> {
-    let env_map = build_sanitized_env(spec.task_temp_dir.as_deref());
+    let mut env_map = build_sanitized_env(spec.task_temp_dir.as_deref());
+    for (k, v) in &spec.env_overrides {
+        env_map.insert(k.clone(), v.clone());
+    }
     let env_block = build_utf16_env_block(&env_map);
     let mut cmd_line = build_command_line(&spec.program, &spec.args);
     let cwd_w = to_wide_null(strip_win_prefix(&spec.cwd).as_os_str());
@@ -475,8 +481,12 @@ fn spawn_restricted_and_capture(
         if wait == WAIT_OBJECT_0 {
             break;
         }
-        if start.elapsed() >= timeout {
-            timed_out = true;
+        let aborted = spec
+            .abort_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed));
+        if aborted || start.elapsed() >= timeout {
+            timed_out = !aborted;
             unsafe { TerminateProcess(proc_guard.0, 1) };
             drop(job);
             unsafe { WaitForSingleObject(proc_guard.0, 5_000) };
@@ -549,6 +559,9 @@ fn spawn_and_capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_sanitized_env(&mut cmd, spec.task_temp_dir.as_deref());
+    for (k, v) in &spec.env_overrides {
+        cmd.env(k, v);
+    }
 
     let start = Instant::now();
     let job = JobGuard::new();
@@ -572,8 +585,12 @@ fn spawn_and_capture(
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
-                if start.elapsed() >= timeout {
-                    timed_out = true;
+                let aborted = spec
+                    .abort_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed));
+                if aborted || start.elapsed() >= timeout {
+                    timed_out = !aborted;
                     let _ = child.kill();
                     drop(job);
                     break child.wait().ok();
@@ -644,6 +661,8 @@ pub fn run_powershell_cmd(
         ],
         cwd: cwd.to_path_buf(),
         task_temp_dir: task_temp_dir.map(Path::to_path_buf),
+        env_overrides: BTreeMap::new(),
+        abort_flag: None,
     };
     let on_out = stream_to_console.then(|| make_console_line_printer("  | ", false));
     let on_err = stream_to_console.then(|| make_console_line_printer("  ! ", true));
@@ -752,7 +771,127 @@ fn build_pi_spec(
         args,
         cwd: worktree_dir.to_path_buf(),
         task_temp_dir: task_temp_dir.map(Path::to_path_buf),
+        env_overrides: BTreeMap::new(),
+        abort_flag: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_pi_oneshot(
+    invocation: &PiInvocation,
+    cwd: &Path,
+    provider: &str,
+    model: &str,
+    system_prompt: &str,
+    prompt: &str,
+    env_overrides: BTreeMap<String, String>,
+    timeout: Duration,
+    events_path: Option<&Path>,
+    stderr_path: Option<&Path>,
+    extra_secrets: &[String],
+) -> Result<RunResult, String> {
+    let (program, mut args) = match invocation {
+        PiInvocation::NodeLauncher { node, launcher } => (
+            node.to_string_lossy().to_string(),
+            vec![strip_win_prefix(launcher).to_string_lossy().to_string()],
+        ),
+        PiInvocation::Direct(pi) => (pi.to_string_lossy().to_string(), Vec::new()),
+    };
+    args.extend([
+        "--provider".to_string(),
+        provider.to_string(),
+        "--model".to_string(),
+        model.to_string(),
+        "--mode".to_string(),
+        "json".to_string(),
+        "--print".to_string(),
+        "--no-session".to_string(),
+        "--no-tools".to_string(),
+        "--no-context-files".to_string(),
+        "--no-extensions".to_string(),
+        "--no-skills".to_string(),
+        "--no-mcp".to_string(),
+        "--no-prompt-templates".to_string(),
+        "--no-themes".to_string(),
+        "--no-approve".to_string(),
+        "--offline".to_string(),
+        "--system-prompt".to_string(),
+        system_prompt.to_string(),
+        "--".to_string(),
+        prompt.to_string(),
+    ]);
+    let spec = SpawnSpec {
+        program,
+        args,
+        cwd: cwd.to_path_buf(),
+        task_temp_dir: None,
+        env_overrides,
+        abort_flag: None,
+    };
+    spawn_and_capture(
+        &spec,
+        timeout,
+        events_path,
+        stderr_path,
+        None,
+        None,
+        extra_secrets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_pi_task_controlled(
+    invocation: &PiInvocation,
+    worktree_dir: &Path,
+    session_dir: &Path,
+    events_path: &Path,
+    stderr_path: &Path,
+    provider: &str,
+    model: &str,
+    agents_md: Option<&Path>,
+    tools: &[String],
+    exclude_tools: &[String],
+    extensions: &[String],
+    skills: &[String],
+    instructions_path: &Path,
+    feedback_path: Option<&Path>,
+    continue_session: bool,
+    timeout: Duration,
+    on_stdout_line: Option<LineCallback>,
+    stream_stderr_to_console: bool,
+    task_temp_dir: Option<&Path>,
+    extra_secrets: &[String],
+    env_overrides: BTreeMap<String, String>,
+    abort_flag: Option<Arc<AtomicBool>>,
+) -> Result<RunResult, String> {
+    let mut spec = build_pi_spec(
+        invocation,
+        worktree_dir,
+        session_dir,
+        provider,
+        model,
+        agents_md,
+        tools,
+        exclude_tools,
+        extensions,
+        skills,
+        instructions_path,
+        feedback_path,
+        continue_session,
+        task_temp_dir,
+    );
+    spec.env_overrides = env_overrides;
+    spec.abort_flag = abort_flag;
+    let on_err = stream_stderr_to_console.then(|| make_console_line_printer("  [stderr] ", true));
+    spawn_and_capture(
+        &spec,
+        timeout,
+        Some(events_path),
+        Some(stderr_path),
+        on_stdout_line,
+        on_err,
+        extra_secrets,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
