@@ -80,7 +80,10 @@ fn should_skip_dir(name: &str) -> bool {
 
 fn is_source_file(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "h" | "cpp" | "hpp")
     )
 }
@@ -132,8 +135,16 @@ fn contains_identifier(line: &str, ident: &str) -> bool {
     while let Some(pos) = line[start..].find(ident) {
         let abs = start + pos;
         let end = abs + ident.len();
-        let before_ok = line[..abs].chars().next_back().map(is_ident_boundary).unwrap_or(true);
-        let after_ok = line[end..].chars().next().map(is_ident_boundary).unwrap_or(true);
+        let before_ok = line[..abs]
+            .chars()
+            .next_back()
+            .map(is_ident_boundary)
+            .unwrap_or(true);
+        let after_ok = line[end..]
+            .chars()
+            .next()
+            .map(is_ident_boundary)
+            .unwrap_or(true);
         if before_ok && after_ok {
             return true;
         }
@@ -148,8 +159,20 @@ fn is_definition_line(line: &str, symbol: &str) -> bool {
         return false;
     }
     let keywords = [
-        "fn ", "struct ", "enum ", "trait ", "type ", "const ", "static ", "mod ",
-        "def ", "class ", "function ", "interface ", "export ", "func ",
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "type ",
+        "const ",
+        "static ",
+        "mod ",
+        "def ",
+        "class ",
+        "function ",
+        "interface ",
+        "export ",
+        "func ",
     ];
     if !contains_identifier(t, symbol) {
         return false;
@@ -340,7 +363,9 @@ pub fn find_caller_signatures_with_access(
                 }
                 let sig = (0..=idx)
                     .rev()
-                    .find_map(|k| is_signature_header(lines[k]).then(|| lines[k].trim().to_string()))
+                    .find_map(|k| {
+                        is_signature_header(lines[k]).then(|| lines[k].trim().to_string())
+                    })
                     .unwrap_or_else(|| trimmed.to_string());
                 let key = (rel.clone(), idx + 1, (*sym).to_string());
                 if seen.insert(key) {
@@ -505,7 +530,10 @@ pub fn build_context_packet_with_access(
         md.push_str("(no matching symbol definitions found in worktree)\n\n");
     } else {
         for hit in &symbol_sources {
-            md.push_str(&format!("### `{}:{}`\n\n```\n{}\n```\n\n", hit.path, hit.line, hit.source_snippet));
+            md.push_str(&format!(
+                "### `{}:{}`\n\n```\n{}\n```\n\n",
+                hit.path, hit.line, hit.source_snippet
+            ));
         }
     }
 
@@ -514,7 +542,10 @@ pub fn build_context_packet_with_access(
         md.push_str("(no callers found in worktree)\n\n");
     } else {
         for c in &caller_signatures {
-            md.push_str(&format!("- `{}:{}` ({}) — `{}`\n", c.path, c.line, c.symbol, c.signature));
+            md.push_str(&format!(
+                "- `{}:{}` ({}) — `{}`\n",
+                c.path, c.line, c.symbol, c.signature
+            ));
         }
         md.push('\n');
     }
@@ -646,7 +677,11 @@ pub fn evaluate_needs_request(
 
     let mut unique: BTreeSet<String> = current_bounds
         .iter()
-        .map(|b| b.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase())
+        .map(|b| {
+            b.replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
         .collect();
     unique.insert(norm.to_ascii_lowercase());
     if unique.len() > policy.max_files {
@@ -791,8 +826,17 @@ mod tests {
 
         let git_exe = PathBuf::from("git");
         let run = |args: &[&str]| {
-            let out = Command::new(&git_exe).current_dir(&repo).args(args).output().unwrap();
-            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&git_exe)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run(&["init", "-b", "main"]);
         run(&["config", "user.name", "test"]);
@@ -802,7 +846,11 @@ mod tests {
 
         // Put a decoy symbol in the repo root .codegraph/ that must NOT be read.
         fs::create_dir_all(repo.join(".codegraph")).unwrap();
-        fs::write(repo.join(".codegraph/decoy.rs"), "pub fn wt_only_symbol() {}\n").unwrap();
+        fs::write(
+            repo.join(".codegraph/decoy.rs"),
+            "pub fn wt_only_symbol() {}\n",
+        )
+        .unwrap();
 
         let job_branch = git::create_job_branch(&git_exe, &repo, "demo", "main", 1).unwrap();
         let (_tb, wt_dir) =
@@ -851,7 +899,10 @@ mod tests {
             &dir,
             None,
         );
-        assert!(task_audit.secure, "audit should remain clean: {task_audit:?}");
+        assert!(
+            task_audit.secure,
+            "audit should remain clean: {task_audit:?}"
+        );
         assert!(task_audit.out_of_bounds_files.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -932,7 +983,10 @@ mod tests {
         let tiny_cfg = ContextConfig { token_budget: 20 };
         let err = build_context_packet(&dir, &card, &tiny_cfg).unwrap_err();
         assert!(err.contains("exceeds budget"), "unexpected error: {err}");
-        assert!(err.contains("without truncation"), "unexpected error: {err}");
+        assert!(
+            err.contains("without truncation"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -958,7 +1012,9 @@ mod tests {
 
         // Second request is refused -> NEEDS_DECISION.
         let second = evaluate_needs_request("src/tokens.rs", &bounds, &policy, true);
-        assert!(matches!(second, NeedsDecision::NeedsDecision { reason } if reason.contains("already granted")));
+        assert!(
+            matches!(second, NeedsDecision::NeedsDecision { reason } if reason.contains("already granted"))
+        );
     }
 
     #[test]
@@ -972,16 +1028,24 @@ mod tests {
             &policy,
             false,
         );
-        assert!(matches!(cross_mod, NeedsDecision::NeedsDecision { reason } if reason.contains("outside the current module")));
+        assert!(
+            matches!(cross_mod, NeedsDecision::NeedsDecision { reason } if reason.contains("outside the current module"))
+        );
 
         // Exceeds file limit (default 3).
         let over_limit = evaluate_needs_request(
             "src/d.rs",
-            &["src/a.rs".to_string(), "src/b.rs".to_string(), "src/c.rs".to_string()],
+            &[
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+                "src/c.rs".to_string(),
+            ],
             &policy,
             false,
         );
-        assert!(matches!(over_limit, NeedsDecision::NeedsDecision { reason } if reason.contains("limit: 3")));
+        assert!(
+            matches!(over_limit, NeedsDecision::NeedsDecision { reason } if reason.contains("limit: 3"))
+        );
 
         // Risk path.
         let risky = evaluate_needs_request(
@@ -990,7 +1054,9 @@ mod tests {
             &policy,
             false,
         );
-        assert!(matches!(risky, NeedsDecision::NeedsDecision { reason } if reason.contains("risk pattern")));
+        assert!(
+            matches!(risky, NeedsDecision::NeedsDecision { reason } if reason.contains("risk pattern"))
+        );
 
         // Invalid path traversal.
         let invalid = evaluate_needs_request(
@@ -1049,7 +1115,10 @@ mod tests {
 
         // Suggests src/lexer.rs first (granted weight=2) then src/tokens.rs (weight=1), ignoring unrelated.
         let s1 = suggest_companion_files(&loaded, &["src/parser.rs".to_string()], 5);
-        assert_eq!(s1, vec!["src/lexer.rs".to_string(), "src/tokens.rs".to_string()]);
+        assert_eq!(
+            s1,
+            vec!["src/lexer.rs".to_string(), "src/tokens.rs".to_string()]
+        );
 
         // Already-included files are excluded.
         let s2 = suggest_companion_files(
@@ -1072,19 +1141,19 @@ mod tests {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("vendor")).unwrap();
         fs::write(dir.join("src/lib.rs"), "pub fn target_fn() -> i32 { 1 }\n").unwrap();
-        fs::write(dir.join("vendor/dep.rs"), "pub fn target_fn() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            dir.join("vendor/dep.rs"),
+            "pub fn target_fn() -> i32 { 2 }\n",
+        )
+        .unwrap();
 
         let mut card = sample_card();
         card.symbols = vec!["target_fn".to_string()];
         let access = AccessConfig::default();
 
-        let packet = build_context_packet_with_access(
-            &dir,
-            &card,
-            &ContextConfig::default(),
-            Some(&access),
-        )
-        .unwrap();
+        let packet =
+            build_context_packet_with_access(&dir, &card, &ContextConfig::default(), Some(&access))
+                .unwrap();
         assert_eq!(packet.symbol_sources.len(), 1);
         assert_eq!(packet.symbol_sources[0].path, "src/lib.rs");
         assert!(!packet.markdown.contains("vendor/dep.rs"));

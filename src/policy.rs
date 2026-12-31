@@ -140,20 +140,20 @@ pub fn check_eligibility(card: &TaskCard, policy: &PolicyConfig) -> Eligibility 
 
     // 2. Machine-checkable acceptance command required.
     if card.accept.cmd.trim().is_empty() {
-        return Eligibility::Refused(
-            "refused: missing accept.cmd (no machine check)".to_string(),
-        );
+        return Eligibility::Refused("refused: missing accept.cmd (no machine check)".to_string());
     }
 
     // 3. Explicit, bounded write scope within configurable file limit.
     if card.write_bounds.is_empty() {
-        return Eligibility::Refused(
-            "refused: write_bounds is empty".to_string(),
-        );
+        return Eligibility::Refused("refused: write_bounds is empty".to_string());
     }
     let mut unique_files = BTreeSet::new();
     for bound in &card.write_bounds {
-        let norm = bound.replace('\\', "/").trim().trim_end_matches('/').to_string();
+        let norm = bound
+            .replace('\\', "/")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         if norm.is_empty() || norm == "." {
             return Eligibility::Refused(
                 "refused: write_bounds cannot be unbounded '.'".to_string(),
@@ -170,7 +170,11 @@ pub fn check_eligibility(card: &TaskCard, policy: &PolicyConfig) -> Eligibility 
     }
 
     // 4. Risk list check on write_bounds and accept.test_files.
-    for path in card.write_bounds.iter().chain(card.accept.test_files.iter()) {
+    for path in card
+        .write_bounds
+        .iter()
+        .chain(card.accept.test_files.iter())
+    {
         if let Some(matched) = matches_risk_pattern(path, &policy.risk_patterns) {
             return Eligibility::Refused(single_line(format!(
                 "refused: path '{path}' matches risk pattern '{matched}'"
@@ -273,7 +277,10 @@ mod tests {
 
     fn assert_refused_one_line(res: &Eligibility, expected_substr: &str) {
         let reason = res.reason().expect("expected refusal");
-        assert!(!reason.contains('\n') && !reason.contains('\r'), "must be one line: {reason:?}");
+        assert!(
+            !reason.contains('\n') && !reason.contains('\r'),
+            "must be one line: {reason:?}"
+        );
         assert!(
             reason.contains(expected_substr),
             "expected '{expected_substr}' in '{reason}'"
@@ -283,7 +290,12 @@ mod tests {
     #[test]
     fn allowed_types_pass_eligibility() {
         let policy = PolicyConfig::default();
-        for t in ["boilerplate", "lint_fix", "tests_from_cases", "pattern_edit"] {
+        for t in [
+            "boilerplate",
+            "lint_fix",
+            "tests_from_cases",
+            "pattern_edit",
+        ] {
             assert!(check_eligibility(&base_card(t), &policy).is_eligible());
         }
     }

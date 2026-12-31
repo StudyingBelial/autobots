@@ -4,8 +4,8 @@ use crate::config::Config;
 use crate::context::{self, IndexStatus};
 use crate::deps::{self, PiInvocation};
 use crate::folder::{
-    self, AccessConfig, AgentRole, IssueState, IssueStatus, ModelPrice, PacketInputs, ProjectConfig,
-    TaskStatus,
+    self, AccessConfig, AgentRole, IssueState, IssueStatus, ModelPrice, PacketInputs,
+    ProjectConfig, TaskStatus,
 };
 use crate::gate;
 use crate::git;
@@ -41,8 +41,8 @@ const SHA256_K: [u32; 64] = [
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut buf = data.to_vec();
@@ -131,10 +131,7 @@ pub enum IssueEvent {
     MergeObserved,
 }
 
-pub fn transition_target(
-    state: &IssueState,
-    event: IssueEvent,
-) -> Result<IssueStatus, String> {
+pub fn transition_target(state: &IssueState, event: IssueEvent) -> Result<IssueStatus, String> {
     let from = state.status;
     let next = match (from, event) {
         (IssueStatus::Queued, IssueEvent::Drive) => IssueStatus::Planning,
@@ -146,7 +143,10 @@ pub fn transition_target(
         (IssueStatus::Running, IssueEvent::DecisionNeeded) => IssueStatus::NeedsYou,
         (IssueStatus::NeedsYou, IssueEvent::Answer) => IssueStatus::Planning,
         (s, IssueEvent::Stop)
-            if !matches!(s, IssueStatus::Ready | IssueStatus::Merged | IssueStatus::Stopped) =>
+            if !matches!(
+                s,
+                IssueStatus::Ready | IssueStatus::Merged | IssueStatus::Stopped
+            ) =>
         {
             IssueStatus::Stopped
         }
@@ -223,10 +223,7 @@ pub fn reset_skipped_to_pending(state: &mut IssueState) -> Vec<String> {
 }
 
 pub fn next_attempt_id(state: &mut IssueState, task_id: &str) -> String {
-    let next = state
-        .attempt_counts
-        .entry(task_id.to_string())
-        .or_insert(0);
+    let next = state.attempt_counts.entry(task_id.to_string()).or_insert(0);
     *next += 1;
     format!("{task_id}-attempt-{next}")
 }
@@ -270,22 +267,14 @@ pub fn load_trusted_configs_from_commit(
     repo: &Path,
     commit_ref: &str,
 ) -> Result<TrustedConfigs, String> {
-    let project_raw = folder::read_file_from_commit(
-        git_exe,
-        repo,
-        commit_ref,
-        ".autobots/project.json",
-    )?
-    .ok_or_else(|| format!("Missing .autobots/project.json at commit '{commit_ref}'."))?;
+    let project_raw =
+        folder::read_file_from_commit(git_exe, repo, commit_ref, ".autobots/project.json")?
+            .ok_or_else(|| format!("Missing .autobots/project.json at commit '{commit_ref}'."))?;
     let project = folder::parse_project_config(&project_raw)?;
 
-    let access_raw = folder::read_file_from_commit(
-        git_exe,
-        repo,
-        commit_ref,
-        ".autobots/access.json",
-    )?
-    .unwrap_or_else(|| "{}".to_string());
+    let access_raw =
+        folder::read_file_from_commit(git_exe, repo, commit_ref, ".autobots/access.json")?
+            .unwrap_or_else(|| "{}".to_string());
     let access = folder::parse_access_config(&access_raw)?;
 
     Ok(TrustedConfigs {
@@ -324,7 +313,11 @@ pub fn save_trusted_config_confirmation(
     };
     let json = serde_json::to_string_pretty(&rec)
         .map_err(|e| format!("Failed to serialize trusted config record: {e}"))?;
-    folder::write_redacted_atomic(&folder::trusted_config_path(repo), &format!("{json}\n"), &[])
+    folder::write_redacted_atomic(
+        &folder::trusted_config_path(repo),
+        &format!("{json}\n"),
+        &[],
+    )
 }
 
 pub fn ensure_trusted_config_confirmed(
@@ -426,12 +419,15 @@ pub fn save_approval(
 
 pub fn load_approval(repo: &Path, issue_id: &str) -> Result<ApprovalRecord, String> {
     let path = folder::issue_approval_path(repo, issue_id);
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))
 }
 
-pub fn collect_local_task_cards(repo: &Path, issue_id: &str) -> Result<BTreeMap<String, String>, String> {
+pub fn collect_local_task_cards(
+    repo: &Path,
+    issue_id: &str,
+) -> Result<BTreeMap<String, String>, String> {
     let dir = folder::issue_tasks_dir(repo, issue_id);
     let mut out = BTreeMap::new();
     if !dir.is_dir() {
@@ -454,8 +450,8 @@ pub fn collect_local_task_cards(repo: &Path, issue_id: &str) -> Result<BTreeMap<
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let raw = fs::read_to_string(&p)
-            .map_err(|e| format!("Failed to read {}: {e}", p.display()))?;
+        let raw =
+            fs::read_to_string(&p).map_err(|e| format!("Failed to read {}: {e}", p.display()))?;
         out.insert(name, raw);
     }
     Ok(out)
@@ -596,8 +592,14 @@ pub fn verify_issue_approval(
         .as_deref()
         .unwrap_or(&approved.test_commit);
     let test_paths: Vec<String> = approved.test_file_hashes.keys().cloned().collect();
-    let current =
-        load_current_approval_input(git_exe, repo, issue_id, base_commit, test_commit, &test_paths)?;
+    let current = load_current_approval_input(
+        git_exe,
+        repo,
+        issue_id,
+        base_commit,
+        test_commit,
+        &test_paths,
+    )?;
     if let Err(diffs) = verify_approval_integrity(&approved, &current) {
         return Err(format!(
             "Approval voided — re-approval required: {}",
@@ -822,7 +824,15 @@ pub fn find_commit_for_attempt(
     let out = git::git_cmd(
         git_exe,
         repo,
-        &["log", branch_or_ref, "--grep", &needle, "-n", "1", "--format=%H"],
+        &[
+            "log",
+            branch_or_ref,
+            "--grep",
+            &needle,
+            "-n",
+            "1",
+            "--format=%H",
+        ],
     )
     .ok()?;
     if out.success {
@@ -990,12 +1000,20 @@ impl UsageBreakdown {
 
     pub fn merge_from(&mut self, other: &UsageBreakdown) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
-        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
-        self.compaction_events = self.compaction_events.saturating_add(other.compaction_events);
-        self.messages_with_usage = self.messages_with_usage.saturating_add(other.messages_with_usage);
+        self.compaction_events = self
+            .compaction_events
+            .saturating_add(other.compaction_events);
+        self.messages_with_usage = self
+            .messages_with_usage
+            .saturating_add(other.messages_with_usage);
         self.messages_missing_usage = self
             .messages_missing_usage
             .saturating_add(other.messages_missing_usage);
@@ -1099,9 +1117,15 @@ pub fn lookup_model_price<'a>(project: &'a ProjectConfig, model: &str) -> Option
         .map(|(_, v)| v)
 }
 
-pub fn compute_usage_cost_usd(project: &ProjectConfig, model: &str, usage: &UsageBreakdown) -> Option<f64> {
+pub fn compute_usage_cost_usd(
+    project: &ProjectConfig,
+    model: &str,
+    usage: &UsageBreakdown,
+) -> Option<f64> {
     let price = lookup_model_price(project, model)?;
-    let cached = usage.cache_read_tokens.saturating_add(usage.cache_write_tokens);
+    let cached = usage
+        .cache_read_tokens
+        .saturating_add(usage.cache_write_tokens);
     let output_total = usage.output_tokens.saturating_add(usage.reasoning_tokens);
     let cost = (usage.input_tokens as f64 / 1_000_000.0) * price.input
         + (cached as f64 / 1_000_000.0) * price.cached
@@ -1185,7 +1209,8 @@ impl BudgetGuard {
         }
         self.turns_seen = self.turns_seen.saturating_add(1);
         if u.messages_missing_usage > 0 {
-            self.stopped_reason = Some("Worker completed message with missing token usage.".to_string());
+            self.stopped_reason =
+                Some("Worker completed message with missing token usage.".to_string());
             abort_flag.store(true, Ordering::Relaxed);
             return;
         }
@@ -1260,7 +1285,10 @@ pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
     }
 }
 
-pub fn build_isolated_model_env(provider: &str, explicit_key: Option<&str>) -> BTreeMap<String, String> {
+pub fn build_isolated_model_env(
+    provider: &str,
+    explicit_key: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut env_map = BTreeMap::new();
     let Some(env_name) = provider_api_key_env(provider) else {
         return env_map;
@@ -1275,6 +1303,25 @@ pub fn build_isolated_model_env(provider: &str, explicit_key: Option<&str>) -> B
     env_map
 }
 
+fn validate_pi_version_output(output: &str) -> Result<String, String> {
+    let ver = output.trim().to_string();
+    if ver.is_empty() {
+        return Err("process_failed: Pi --version returned empty output".to_string());
+    }
+
+    let matches_pin = ver.split_whitespace().any(|part| {
+        part.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .trim_start_matches('v')
+            == PINNED_PI_VERSION
+    });
+    if !matches_pin {
+        return Err(format!(
+            "process_failed: Pi version mismatch; expected {PINNED_PI_VERSION}, got '{ver}'"
+        ));
+    }
+    Ok(ver)
+}
+
 pub fn check_pi_version(pi_exe: &Path) -> Result<String, String> {
     let out = std::process::Command::new(pi_exe)
         .arg("--version")
@@ -1286,11 +1333,7 @@ pub fn check_pi_version(pi_exe: &Path) -> Result<String, String> {
             out.status.code()
         ));
     }
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if ver.is_empty() {
-        return Err("process_failed: Pi --version returned empty output".to_string());
-    }
-    Ok(ver)
+    validate_pi_version_output(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn extract_pi_assistant_text(stream: &str) -> String {
@@ -1392,8 +1435,12 @@ impl ModelCaller for PiModelCaller {
             self.explicit_keys.get(&provider).map(String::as_str),
         );
         let stamp = Local::now().timestamp_nanos_opt().unwrap_or(0);
-        let events_path = self.logs_dir.join(format!("{}-{stamp}.events.jsonl", req.role));
-        let stderr_path = self.logs_dir.join(format!("{}-{stamp}.stderr.log", req.role));
+        let events_path = self
+            .logs_dir
+            .join(format!("{}-{stamp}.events.jsonl", req.role));
+        let stderr_path = self
+            .logs_dir
+            .join(format!("{}-{stamp}.stderr.log", req.role));
         let _ = fs::create_dir_all(&self.logs_dir);
 
         let res: RunResult = run_with_backoff(MAX_MODEL_RETRIES, |_| {
@@ -1586,7 +1633,10 @@ pub fn gather_code_graph_summary(
 ) -> CodeGraphPacket {
     let status = context::ensure_worktree_index(wt_dir, codegraph_bin);
     if matches!(status, IndexStatus::Initialized | IndexStatus::Synced) {
-        let mut lines = vec![format!("[code_graph: {} — advisory only, not proof of correctness]", status.as_label())];
+        let mut lines = vec![format!(
+            "[code_graph: {} — advisory only, not proof of correctness]",
+            status.as_label()
+        )];
         for sym in symbols {
             let hits = context::find_symbol_in_worktree_with_access(wt_dir, sym, access);
             for h in hits.into_iter().take(5) {
@@ -1728,7 +1778,13 @@ impl GitHubClient for CliGitHubClient {
     fn view_issue(&self, repo: &Path, issue_id: &str) -> Result<IssueSnapshot, String> {
         let out = std::process::Command::new(&self.gh_exe)
             .current_dir(repo)
-            .args(["issue", "view", issue_id, "--json", "number,title,body,labels,url"])
+            .args([
+                "issue",
+                "view",
+                issue_id,
+                "--json",
+                "number,title,body,labels,url",
+            ])
             .output()
             .map_err(|e| format!("github_unavailable: failed to run gh ({e})"))?;
         if !out.status.success() {
@@ -1775,7 +1831,10 @@ impl GitHubClient for CliGitHubClient {
     fn push_branch(&self, repo: &Path, branch: &str) -> Result<(), String> {
         let out = git::git_cmd(&self.git_exe, repo, &["push", "-u", "origin", branch])?;
         if !out.success {
-            return Err(format!("github_unavailable: git push failed: {}", out.stderr));
+            return Err(format!(
+                "github_unavailable: git push failed: {}",
+                out.stderr
+            ));
         }
         Ok(())
     }
@@ -1784,7 +1843,10 @@ impl GitHubClient for CliGitHubClient {
         let ref_spec = format!("refs/heads/{branch}");
         let out = git::git_cmd(&self.git_exe, repo, &["ls-remote", "origin", &ref_spec])?;
         if !out.success {
-            return Err(format!("github_unavailable: git ls-remote failed: {}", out.stderr));
+            return Err(format!(
+                "github_unavailable: git ls-remote failed: {}",
+                out.stderr
+            ));
         }
         let sha = out
             .stdout
@@ -1811,8 +1873,8 @@ impl GitHubClient for CliGitHubClient {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        let val: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("Invalid gh pr JSON: {e}"))?;
+        let val: Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid gh pr JSON: {e}"))?;
         let state = val
             .get("state")
             .and_then(Value::as_str)
@@ -1974,7 +2036,9 @@ pub fn format_draft_pr_body(
             out.push_str(&format!("- [ ] {}: {}\n", m.id, m.description));
         }
     }
-    out.push_str("\nNote: `ready` means configured checks passed; a human must review and merge.\n");
+    out.push_str(
+        "\nNote: `ready` means configured checks passed; a human must review and merge.\n",
+    );
     out
 }
 
@@ -2012,7 +2076,9 @@ fn issue_branch_name(issue_id: &str) -> String {
 }
 
 fn controller_worktree_dir(repo: &Path, issue_id: &str, label: &str) -> PathBuf {
-    folder::local_issue_dir(repo, issue_id).join("worktrees").join(label)
+    folder::local_issue_dir(repo, issue_id)
+        .join("worktrees")
+        .join(label)
 }
 
 fn remove_worktree(git_exe: &Path, repo: &Path, wt_dir: &Path) {
@@ -2070,7 +2136,10 @@ fn ensure_branch_worktree(
         )?
     };
     if !out.success {
-        return Err(format!("git worktree add branch '{branch}' failed: {}", out.stderr));
+        return Err(format!(
+            "git worktree add branch '{branch}' failed: {}",
+            out.stderr
+        ));
     }
     Ok(())
 }
@@ -2205,7 +2274,12 @@ pub fn drive_issue_with_deps(
                 if let Ok(Some(pr)) = gh.view_pr(&opts.repo, branch) {
                     if pr.merged && state.status == IssueStatus::Ready {
                         apply_issue_transition(&mut state, IssueEvent::MergeObserved, None)?;
-                        save_state_and_log(&opts.repo, &opts.issue_id, &state, &opts.extra_secrets)?;
+                        save_state_and_log(
+                            &opts.repo,
+                            &opts.issue_id,
+                            &state,
+                            &opts.extra_secrets,
+                        )?;
                     } else if pr.state.eq_ignore_ascii_case("CLOSED")
                         && !pr.merged
                         && state.status == IssueStatus::Ready
@@ -2215,7 +2289,12 @@ pub fn drive_issue_with_deps(
                             IssueEvent::Stop,
                             Some("PR closed unmerged".to_string()),
                         )?;
-                        save_state_and_log(&opts.repo, &opts.issue_id, &state, &opts.extra_secrets)?;
+                        save_state_and_log(
+                            &opts.repo,
+                            &opts.issue_id,
+                            &state,
+                            &opts.extra_secrets,
+                        )?;
                     }
                 }
             }
@@ -2327,7 +2406,10 @@ pub fn drive_issue_with_deps(
         return Err(err);
     }
 
-    let call_id = format!("planner-{}", Local::now().timestamp_nanos_opt().unwrap_or(0));
+    let call_id = format!(
+        "planner-{}",
+        Local::now().timestamp_nanos_opt().unwrap_or(0)
+    );
     record_intent(
         &opts.repo,
         &opts.issue_id,
@@ -2344,7 +2426,9 @@ pub fn drive_issue_with_deps(
     let call_res = caller.call(&ModelCallRequest {
         role: "planner",
         model: planner_model.clone(),
-        system_prompt: "Return strictly valid JSON matching PlannerOutput (kind: question or plan).".to_string(),
+        system_prompt:
+            "Return strictly valid JSON matching PlannerOutput (kind: question or plan)."
+                .to_string(),
         prompt: packet,
         timeout: baseline_timeout,
     });
@@ -2531,7 +2615,9 @@ pub fn drive_issue_with_deps(
                 )?;
                 card_raw_map.insert(file_name, raw);
                 state.tasks.insert(task.id.clone(), TaskStatus::Pending);
-                state.depends_on.insert(task.id.clone(), task.depends_on.clone());
+                state
+                    .depends_on
+                    .insert(task.id.clone(), task.depends_on.clone());
             }
 
             let criteria_json = serde_json::to_string_pretty(&plan.acceptance_criteria)
@@ -2559,7 +2645,8 @@ pub fn drive_issue_with_deps(
             state.test_commit = Some(test_commit.clone());
 
             let unchanged_from_approval = if let Some(prev) = previous_approval {
-                let test_files = read_test_files_from_commit(git_exe, &opts.repo, &test_commit, &test_paths)?;
+                let test_files =
+                    read_test_files_from_commit(git_exe, &opts.repo, &test_commit, &test_paths)?;
                 let cur = ApprovalInput {
                     base_commit: base_commit.clone(),
                     test_commit: prev.test_commit.clone(),
@@ -2619,7 +2706,14 @@ pub fn approve_issue(
         .unwrap_or_else(|_| "[]".to_string());
     let test_paths: Vec<String> = serde_json::from_str(&manifest_raw).unwrap_or_default();
 
-    let input = load_current_approval_input(git_exe, repo, issue_id, &base_commit, &test_commit, &test_paths)?;
+    let input = load_current_approval_input(
+        git_exe,
+        repo,
+        issue_id,
+        &base_commit,
+        &test_commit,
+        &test_paths,
+    )?;
     let rec = build_approval_record(&input);
     save_approval(repo, issue_id, &rec, extra_secrets)?;
 
@@ -2681,7 +2775,11 @@ pub fn close_issue(
 ) -> Result<IssueState, String> {
     let _lock = folder::acquire_lock(repo)?;
     let mut state = folder::load_issue_state(repo, issue_id)?;
-    apply_issue_transition(&mut state, IssueEvent::MergeObserved, Some("Closed locally".to_string()))?;
+    apply_issue_transition(
+        &mut state,
+        IssueEvent::MergeObserved,
+        Some("Closed locally".to_string()),
+    )?;
     save_state_and_log(repo, issue_id, &state, extra_secrets)?;
     Ok(state)
 }
@@ -2700,7 +2798,8 @@ pub fn show_issue(repo: &Path, issue_id: &str, git_exe: &Path) -> Result<ShowRep
     let events_count = folder::load_issue_events(repo, issue_id)
         .map(|v| v.len())
         .unwrap_or(0);
-    let (approval_valid, approval_error) = if folder::issue_approval_path(repo, issue_id).is_file() {
+    let (approval_valid, approval_error) = if folder::issue_approval_path(repo, issue_id).is_file()
+    {
         match verify_issue_approval(git_exe, repo, issue_id, &state) {
             Ok(_) => (Some(true), None),
             Err(e) => (Some(false), Some(e)),
@@ -2728,7 +2827,10 @@ pub fn publish_ready_issue(
     let _lock = folder::acquire_lock(repo)?;
     let mut state = folder::load_issue_state(repo, issue_id)?;
     if state.status != IssueStatus::Ready {
-        return Err(format!("Issue '{issue_id}' is {:?}, not ready.", state.status));
+        return Err(format!(
+            "Issue '{issue_id}' is {:?}, not ready.",
+            state.status
+        ));
     }
     if state.local_only {
         return Ok(state);
@@ -2950,11 +3052,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("autobots-ctrl-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let git_exe = Path::new("git");
-        assert!(git::git_cmd(git_exe, &dir, &["init", "-b", "main"]).unwrap().success);
+        assert!(
+            git::git_cmd(git_exe, &dir, &["init", "-b", "main"])
+                .unwrap()
+                .success
+        );
         let _ = git::git_cmd(git_exe, &dir, &["config", "user.name", "Test"]);
         let _ = git::git_cmd(git_exe, &dir, &["config", "user.email", "test@local"]);
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
         folder::init_folder(&dir).unwrap();
         let mut proj = ProjectConfig::default();
         proj.setup_cmd = String::new();
@@ -2966,7 +3076,11 @@ mod tests {
         )
         .unwrap();
         assert!(git::git_cmd(git_exe, &dir, &["add", "-A"]).unwrap().success);
-        assert!(git::git_cmd(git_exe, &dir, &["commit", "-m", "initial"]).unwrap().success);
+        assert!(
+            git::git_cmd(git_exe, &dir, &["commit", "-m", "initial"])
+                .unwrap()
+                .success
+        );
         dir
     }
 
@@ -2998,7 +3112,11 @@ mod tests {
             *self.pushes.borrow_mut() += 1;
             Ok(())
         }
-        fn remote_branch_head(&self, _repo: &Path, _branch: &str) -> Result<Option<String>, String> {
+        fn remote_branch_head(
+            &self,
+            _repo: &Path,
+            _branch: &str,
+        ) -> Result<Option<String>, String> {
             Ok(self.remote_head.borrow().clone())
         }
         fn view_pr(&self, _repo: &Path, _branch: &str) -> Result<Option<PrInfo>, String> {
@@ -3051,6 +3169,18 @@ mod tests {
     }
 
     #[test]
+    fn pi_version_must_match_the_pinned_release_exactly() {
+        assert_eq!(validate_pi_version_output("1.11.0\n").unwrap(), "1.11.0");
+        assert_eq!(
+            validate_pi_version_output("pi v1.11.0").unwrap(),
+            "pi v1.11.0"
+        );
+        assert!(validate_pi_version_output("1.12.0").is_err());
+        assert!(validate_pi_version_output("1.11.01").is_err());
+        assert!(validate_pi_version_output("").is_err());
+    }
+
+    #[test]
     fn t1_editing_approved_item_blocks_until_reapproval() {
         let repo = make_temp_repo("t1");
         let issue_file = repo.join(".autobots/local/issue-1.md");
@@ -3080,9 +3210,14 @@ mod tests {
             codegraph_bin: Some("missing-codegraph-bin".to_string()),
             extra_secrets: Vec::new(),
         };
-        let report =
-            drive_issue_with_deps(&opts, &Config::default(), Path::new("git"), &LocalOnlyGitHubClient, &mut caller)
-                .unwrap();
+        let report = drive_issue_with_deps(
+            &opts,
+            &Config::default(),
+            Path::new("git"),
+            &LocalOnlyGitHubClient,
+            &mut caller,
+        )
+        .unwrap();
         assert_eq!(report.status, IssueStatus::AwaitingApproval);
 
         approve_issue(&repo, "1", Path::new("git"), &[]).unwrap();
@@ -3105,8 +3240,16 @@ mod tests {
             serde_json::to_string_pretty(&proj).unwrap(),
         )
         .unwrap();
-        assert!(git::git_cmd(Path::new("git"), &repo, &["add", "-A"]).unwrap().success);
-        assert!(git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "fail base"]).unwrap().success);
+        assert!(
+            git::git_cmd(Path::new("git"), &repo, &["add", "-A"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "fail base"])
+                .unwrap()
+                .success
+        );
 
         let issue_file = repo.join(".autobots/local/issue-2.md");
         fs::create_dir_all(issue_file.parent().unwrap()).unwrap();
@@ -3130,10 +3273,14 @@ mod tests {
             codegraph_bin: None,
             extra_secrets: Vec::new(),
         };
-        assert!(
-            drive_issue_with_deps(&opts, &Config::default(), Path::new("git"), &LocalOnlyGitHubClient, &mut caller)
-                .is_err()
-        );
+        assert!(drive_issue_with_deps(
+            &opts,
+            &Config::default(),
+            Path::new("git"),
+            &LocalOnlyGitHubClient,
+            &mut caller
+        )
+        .is_err());
         assert_eq!(caller.calls, 0);
         let _ = fs::remove_dir_all(&repo);
     }
@@ -3142,10 +3289,42 @@ mod tests {
     fn t3_and_t4_journal_recovery_and_unconfirmed_spend() {
         let repo = make_temp_repo("t3t4");
         let issue_id = "3";
-        record_intent(&repo, issue_id, "model_call", "c1", json!({ "reserved_usd": 0.42 }), &[]).unwrap();
-        record_intent(&repo, issue_id, "attempt", "t1-attempt-1", json!({ "task_id": "t1" }), &[]).unwrap();
-        record_intent(&repo, issue_id, "push", "p1", json!({ "branch": "autobots/issue-3", "local_sha": "abc" }), &[]).unwrap();
-        record_intent(&repo, issue_id, "pr", "pr1", json!({ "branch": "autobots/issue-3" }), &[]).unwrap();
+        record_intent(
+            &repo,
+            issue_id,
+            "model_call",
+            "c1",
+            json!({ "reserved_usd": 0.42 }),
+            &[],
+        )
+        .unwrap();
+        record_intent(
+            &repo,
+            issue_id,
+            "attempt",
+            "t1-attempt-1",
+            json!({ "task_id": "t1" }),
+            &[],
+        )
+        .unwrap();
+        record_intent(
+            &repo,
+            issue_id,
+            "push",
+            "p1",
+            json!({ "branch": "autobots/issue-3", "local_sha": "abc" }),
+            &[],
+        )
+        .unwrap();
+        record_intent(
+            &repo,
+            issue_id,
+            "pr",
+            "pr1",
+            json!({ "branch": "autobots/issue-3" }),
+            &[],
+        )
+        .unwrap();
 
         let entries = read_journal(&repo, issue_id).unwrap();
         let rebuilt = rebuild_state_from_journal(&entries);
@@ -3154,9 +3333,15 @@ mod tests {
 
         let actions = plan_recovery(&entries, Path::new("git"), &repo, issue_id);
         assert!(actions.iter().any(|a| matches!(a, RecoveryAction::ChargeUnconfirmedModelCall { call_id, .. } if call_id == "c1")));
-        assert!(actions.iter().any(|a| matches!(a, RecoveryAction::DiscardAttemptWorktree { .. })));
-        assert!(actions.iter().any(|a| matches!(a, RecoveryAction::ComparePushHeads { .. })));
-        assert!(actions.iter().any(|a| matches!(a, RecoveryAction::CheckExistingPr { .. })));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::DiscardAttemptWorktree { .. })));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::ComparePushHeads { .. })));
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, RecoveryAction::CheckExistingPr { .. })));
 
         let gh = RecordingGh {
             pushes: RefCell::new(0),
@@ -3180,21 +3365,32 @@ mod tests {
         state.branch = Some("main".to_string());
         state.base_commit = Some(resolve_commit_sha(Path::new("git"), &repo, "HEAD").unwrap());
         state.test_commit = state.base_commit.clone();
-        folder::write_redacted_atomic(&folder::issue_draft_spec_path(&repo, issue_id), "# Spec\n", &[]).unwrap();
-        folder::write_redacted_atomic(&folder::issue_snapshot_path(&repo, issue_id), "{}\n", &[]).unwrap();
-        folder::write_redacted_atomic(&plan_tests_manifest_path(&repo, issue_id), "[]\n", &[]).unwrap();
-        folder::save_issue_state(&repo, issue_id, &state, &[]).unwrap();
-        let rec = build_approval_record(&load_current_approval_input(
-            Path::new("git"),
-            &repo,
-            issue_id,
-            state.base_commit.as_deref().unwrap(),
-            state.test_commit.as_deref().unwrap(),
+        folder::write_redacted_atomic(
+            &folder::issue_draft_spec_path(&repo, issue_id),
+            "# Spec\n",
             &[],
-        ).unwrap());
+        )
+        .unwrap();
+        folder::write_redacted_atomic(&folder::issue_snapshot_path(&repo, issue_id), "{}\n", &[])
+            .unwrap();
+        folder::write_redacted_atomic(&plan_tests_manifest_path(&repo, issue_id), "[]\n", &[])
+            .unwrap();
+        folder::save_issue_state(&repo, issue_id, &state, &[]).unwrap();
+        let rec = build_approval_record(
+            &load_current_approval_input(
+                Path::new("git"),
+                &repo,
+                issue_id,
+                state.base_commit.as_deref().unwrap(),
+                state.test_commit.as_deref().unwrap(),
+                &[],
+            )
+            .unwrap(),
+        );
         save_approval(&repo, issue_id, &rec, &[]).unwrap();
 
-        let published = publish_ready_issue(&repo, issue_id, "main", Path::new("git"), &gh, &[]).unwrap();
+        let published =
+            publish_ready_issue(&repo, issue_id, "main", Path::new("git"), &gh, &[]).unwrap();
         assert_eq!(*gh.pr_creates.borrow(), 0);
         assert_eq!(published.pr_number, Some(99));
         let _ = fs::remove_dir_all(&repo);
@@ -3203,7 +3399,8 @@ mod tests {
     #[test]
     fn t5_call_exceeding_budget_is_not_sent() {
         let proj = ProjectConfig::default();
-        let reserved = estimate_planner_reservation_usd(&proj, &proj.models.planner, 40_000, 100_000).unwrap();
+        let reserved =
+            estimate_planner_reservation_usd(&proj, &proj.models.planner, 40_000, 100_000).unwrap();
         let guard = BudgetGuard::new(0.10, 0.0, 0.0, 10);
         assert!(guard.can_send_planner(reserved).is_err());
     }
@@ -3211,7 +3408,12 @@ mod tests {
     #[test]
     fn t6_code_graph_missing_falls_back_with_label() {
         let repo = make_temp_repo("t6");
-        let pkt = gather_code_graph_summary(&repo, None, &["add".to_string()], Some("no-such-codegraph-bin"));
+        let pkt = gather_code_graph_summary(
+            &repo,
+            None,
+            &["add".to_string()],
+            Some("no-such-codegraph-bin"),
+        );
         assert!(!pkt.available);
         assert!(pkt.fallback_used);
         assert!(pkt.summary.contains("unavailable"));
@@ -3251,7 +3453,9 @@ mod tests {
         assert_eq!(updated.status, IssueStatus::Planning);
         assert_eq!(updated.question, None);
         assert_eq!(updated.tasks.get("t2"), Some(&TaskStatus::Pending));
-        assert!(folder::issue_answers_dir(&repo, "8").join("q1.md").is_file());
+        assert!(folder::issue_answers_dir(&repo, "8")
+            .join("q1.md")
+            .is_file());
         let events = read_journal(&repo, "8").unwrap();
         assert!(events.iter().any(|e| e.kind == "answer" && e.id == "q1"));
         let _ = fs::remove_dir_all(&repo);
@@ -3317,7 +3521,14 @@ mod tests {
             codegraph_bin: Some("missing-codegraph-bin".to_string()),
             extra_secrets: Vec::new(),
         };
-        let rep = drive_issue_with_deps(&opts, &Config::default(), Path::new("git"), &LocalOnlyGitHubClient, &mut caller).unwrap();
+        let rep = drive_issue_with_deps(
+            &opts,
+            &Config::default(),
+            Path::new("git"),
+            &LocalOnlyGitHubClient,
+            &mut caller,
+        )
+        .unwrap();
         assert_eq!(rep.status, IssueStatus::AwaitingApproval);
         approve_issue(&repo, "10", Path::new("git"), &[]).unwrap();
 

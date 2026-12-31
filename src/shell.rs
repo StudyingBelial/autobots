@@ -65,7 +65,9 @@ fn print_banner(config_override: Option<&Path>) {
             println!("Config not initialized yet. Type /setup to configure.");
         }
     }
-    println!("Type /help for commands, /run to start a job, /health to check model, /exit to quit.\n");
+    println!(
+        "Type /help for commands, /run to start a job, /health to check model, /exit to quit.\n"
+    );
 }
 
 fn print_help() {
@@ -77,21 +79,29 @@ fn print_help() {
     println!("  /init <name> --project <dir> [--task <name[:prompt]>]... [--spec <file|->] [--agent <name>] [--force] [--json]");
     println!("      Scaffold a job folder and instructions without manual authoring");
     println!("  /validate [job] [--spec <file|->] [--agent <name>] [--branch <branch>] [--handoff <dir>] [--json]");
-    println!("      Pre-flight validate manifest, git state, bounds, and agents without running Pi");
+    println!(
+        "      Pre-flight validate manifest, git state, bounds, and agents without running Pi"
+    );
     println!("  /status [job_id|job] [--run <n>] [--all] [--compact] [--json]");
     println!("      Inspect active or finished jobs (and compact handoffs)");
     println!("  /cancel <job_id|job> [--run <n>] [--json]");
     println!("      Cancel a running or queued job");
-    println!("  /logs <job_id|job> [--run <n>] [--task <name>] [--stream <s>] [--tail <n>] [--json]");
+    println!(
+        "  /logs <job_id|job> [--run <n>] [--task <name>] [--stream <s>] [--tail <n>] [--json]"
+    );
     println!("      Tail worker, setup, or task logs (events, stderr, test, test-stdout, test-stderr, all)");
-    println!("  /diff <job_id|job> [--run <n>] [--task <name>] [--stat] [--max-lines <n>] [--json]");
+    println!(
+        "  /diff <job_id|job> [--run <n>] [--task <name>] [--stat] [--max-lines <n>] [--json]"
+    );
     println!("      Show git diff stat/patch for a job run or task");
     println!("  /history [number]");
     println!("      Browse past job runs and inspect individual agent task results");
     println!("  /eval [--job <name>] [--agent <name>] [--model <name>] [--prompt-version <v>] [--since <YYYY-MM-DD>] [--limit <n>] [--group-by agent|model|agent-model|all] [--include-reused] [--json]");
     println!("      Show pass-rate, retry, security, token, tool-call, and duration metrics (alias: /stats)");
     println!("  /compare <A> <B> [--agent-a .. --agent-b ..] [--model-a .. --model-b ..] [--prompt-a .. --prompt-b ..] [--job <name>] [--include-reused] [--json]");
-    println!("      Compare two runs (job_id, job:run, #index, path) or two agent/model/prompt cohorts");
+    println!(
+        "      Compare two runs (job_id, job:run, #index, path) or two agent/model/prompt cohorts"
+    );
     println!("  /health");
     println!("      Check model server connection health");
     println!("  /jobs");
@@ -314,10 +324,10 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
                 let raw = args
                     .get(i)
                     .ok_or_else(|| "Missing value for --max-retries".to_string())?;
-                max_retries_override = Some(
-                    raw.parse()
-                        .map_err(|_| "--max-retries must be a non-negative integer.".to_string())?,
-                );
+                max_retries_override =
+                    Some(raw.parse().map_err(|_| {
+                        "--max-retries must be a non-negative integer.".to_string()
+                    })?);
             }
             "--stop-on" => {
                 i += 1;
@@ -422,7 +432,10 @@ fn handle_run(config_override: Option<&Path>, args: &[String]) -> Result<(), Str
                 serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
             );
         } else {
-            println!("Submitted detached job: {} (status: {})", state.job_id, state.status_path);
+            println!(
+                "Submitted detached job: {} (status: {})",
+                state.job_id, state.status_path
+            );
         }
         return Ok(());
     }
@@ -487,10 +500,10 @@ fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), 
                 let raw = args
                     .get(i)
                     .ok_or_else(|| "Missing value for --max-retries".to_string())?;
-                max_retries_override = Some(
-                    raw.parse()
-                        .map_err(|_| "--max-retries must be a non-negative integer.".to_string())?,
-                );
+                max_retries_override =
+                    Some(raw.parse().map_err(|_| {
+                        "--max-retries must be a non-negative integer.".to_string()
+                    })?);
             }
             "--stop-on" => {
                 i += 1;
@@ -587,7 +600,10 @@ fn handle_resume(config_override: Option<&Path>, args: &[String]) -> Result<(), 
                 serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
             );
         } else {
-            println!("Submitted detached resume: {} (status: {})", state.job_id, state.status_path);
+            println!(
+                "Submitted detached resume: {} (status: {})",
+                state.job_id, state.status_path
+            );
         }
         return Ok(());
     }
@@ -618,19 +634,35 @@ fn handle_init(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         match args[i].as_str() {
             "--project" => {
                 i += 1;
-                project = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --project".to_string())?);
+                project = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --project".to_string())?,
+                );
             }
             "--task" => {
                 i += 1;
-                tasks.push(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+                tasks.push(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --task".to_string())?,
+                );
             }
             "--spec" => {
                 i += 1;
-                spec_arg = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --spec".to_string())?);
+                spec_arg = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --spec".to_string())?,
+                );
             }
             "--agent" => {
                 i += 1;
-                agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+                agent = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent".to_string())?,
+                );
             }
             "--force" => force = true,
             "--json" => json_output = true,
@@ -643,7 +675,10 @@ fn handle_init(config_override: Option<&Path>, args: &[String]) -> Result<(), St
     let mut spec = if let Some(ref sa) = spec_arg {
         orchestrate::read_spec_input(sa)?
     } else {
-        let project_dir = project.ok_or_else(|| "Usage: /init <name> --project <dir> [--task <name[:prompt]>]... | --spec <file>".to_string())?;
+        let project_dir = project.ok_or_else(|| {
+            "Usage: /init <name> --project <dir> [--task <name[:prompt]>]... | --spec <file>"
+                .to_string()
+        })?;
         let parsed_tasks = if tasks.is_empty() {
             vec![orchestrate::parse_task_arg("impl")?]
         } else {
@@ -673,7 +708,10 @@ fn handle_init(config_override: Option<&Path>, args: &[String]) -> Result<(), St
     }
     let init = orchestrate::materialize_spec(&cfg, &spec, name.as_deref(), None, force, false)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&init).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&init).map_err(|e| e.to_string())?
+        );
     } else {
         println!("Initialized job '{}' at {}", init.job_name, init.job_dir);
     }
@@ -696,26 +734,48 @@ fn handle_validate(config_override: Option<&Path>, args: &[String]) -> Result<()
         match args[i].as_str() {
             "--job" => {
                 i += 1;
-                job_input = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+                job_input = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --job".to_string())?,
+                );
             }
             "--spec" => {
                 i += 1;
-                spec_arg = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --spec".to_string())?);
+                spec_arg = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --spec".to_string())?,
+                );
             }
             "--agent" => {
                 i += 1;
-                agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+                agent = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent".to_string())?,
+                );
             }
             "--branch" => {
                 i += 1;
-                branch = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --branch".to_string())?);
+                branch = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --branch".to_string())?,
+                );
             }
             "--handoff" => {
                 i += 1;
-                handoff = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --handoff".to_string())?);
+                handoff = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --handoff".to_string())?,
+                );
             }
             "--json" => json_output = true,
-            other if !other.starts_with('-') && job_input.is_none() => job_input = Some(other.to_string()),
+            other if !other.starts_with('-') && job_input.is_none() => {
+                job_input = Some(other.to_string())
+            }
             other => return Err(format!("Unknown /validate option: {other}")),
         }
         i += 1;
@@ -734,7 +794,10 @@ fn handle_validate(config_override: Option<&Path>, args: &[String]) -> Result<()
         handoff.as_deref(),
     );
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_validation_report(&report);
     }
@@ -757,13 +820,20 @@ fn handle_status(config_override: Option<&Path>, args: &[String]) -> Result<(), 
         match args[i].as_str() {
             "--run" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
-                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(
+                    raw.parse()
+                        .map_err(|_| "--run must be a positive integer.".to_string())?,
+                );
             }
             "--all" => all = true,
             "--compact" => compact = true,
             "--json" => json_output = true,
-            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
             other => return Err(format!("Unknown /status option: {other}")),
         }
         i += 1;
@@ -772,7 +842,11 @@ fn handle_status(config_override: Option<&Path>, args: &[String]) -> Result<(), 
     if all || target.is_none() {
         let states = orchestrate::collect_job_states(logs_root);
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "jobs": states })).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "jobs": states }))
+                    .map_err(|e| e.to_string())?
+            );
         } else {
             orchestrate::print_status_list(&states);
         }
@@ -782,11 +856,17 @@ fn handle_status(config_override: Option<&Path>, args: &[String]) -> Result<(), 
     let state = orchestrate::resolve_job_state(logs_root, target.as_deref().unwrap_or(""), run)?;
     if compact {
         let handoff = orchestrate::read_compact_handoff(&state)?;
-        println!("{}", serde_json::to_string_pretty(&handoff).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&handoff).map_err(|e| e.to_string())?
+        );
         return Ok(());
     }
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_status_detail(&state);
     }
@@ -807,20 +887,31 @@ fn handle_cancel(config_override: Option<&Path>, args: &[String]) -> Result<(), 
         match args[i].as_str() {
             "--run" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
-                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(
+                    raw.parse()
+                        .map_err(|_| "--run must be a positive integer.".to_string())?,
+                );
             }
             "--json" => json_output = true,
-            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
             other => return Err(format!("Unknown /cancel option: {other}")),
         }
         i += 1;
     }
 
-    let target = target.ok_or_else(|| "Usage: /cancel <job_id|job> [--run <n>] [--json]".to_string())?;
+    let target =
+        target.ok_or_else(|| "Usage: /cancel <job_id|job> [--run <n>] [--json]".to_string())?;
     let state = orchestrate::cancel_job(logs_root, &target, run)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+        );
     } else {
         println!("Cancelled job '{}' (state={}).", state.job_id, state.state);
     }
@@ -844,24 +935,42 @@ fn handle_logs(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         match args[i].as_str() {
             "--run" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
-                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(
+                    raw.parse()
+                        .map_err(|_| "--run must be a positive integer.".to_string())?,
+                );
             }
             "--task" => {
                 i += 1;
-                task = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+                task = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --task".to_string())?,
+                );
             }
             "--stream" => {
                 i += 1;
-                stream = args.get(i).cloned().ok_or_else(|| "Missing value for --stream".to_string())?;
+                stream = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "Missing value for --stream".to_string())?;
             }
             "--tail" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --tail".to_string())?;
-                tail = raw.parse().map_err(|_| "--tail must be a non-negative integer.".to_string())?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --tail".to_string())?;
+                tail = raw
+                    .parse()
+                    .map_err(|_| "--tail must be a non-negative integer.".to_string())?;
             }
             "--json" => json_output = true,
-            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
             other => return Err(format!("Unknown /logs option: {other}")),
         }
         i += 1;
@@ -871,9 +980,13 @@ fn handle_logs(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         "Usage: /logs <job_id|job> [--run <n>] [--task <name>] [--stream <s>] [--tail <n>] [--json]"
             .to_string()
     })?;
-    let report = orchestrate::read_job_logs(logs_root, &target, run, task.as_deref(), &stream, tail)?;
+    let report =
+        orchestrate::read_job_logs(logs_root, &target, run, task.as_deref(), &stream, tail)?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_logs_report(&report);
     }
@@ -897,23 +1010,36 @@ fn handle_diff(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         match args[i].as_str() {
             "--run" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --run".to_string())?;
-                run = Some(raw.parse().map_err(|_| "--run must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --run".to_string())?;
+                run = Some(
+                    raw.parse()
+                        .map_err(|_| "--run must be a positive integer.".to_string())?,
+                );
             }
             "--task" => {
                 i += 1;
-                task = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --task".to_string())?);
+                task = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --task".to_string())?,
+                );
             }
             "--stat" => stat_only = true,
             "--max-lines" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --max-lines".to_string())?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-lines".to_string())?;
                 max_lines = raw
                     .parse()
                     .map_err(|_| "--max-lines must be a non-negative integer.".to_string())?;
             }
             "--json" => json_output = true,
-            other if !other.starts_with('-') && target.is_none() => target = Some(other.to_string()),
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string())
+            }
             other => return Err(format!("Unknown /diff option: {other}")),
         }
         i += 1;
@@ -933,7 +1059,10 @@ fn handle_diff(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         max_lines,
     )?;
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_diff_report(&report);
     }
@@ -956,7 +1085,10 @@ fn handle_history(config_override: Option<&Path>, args: &[String]) -> Result<(),
             .parse()
             .map_err(|_| format!("Invalid history index '{first}'. Use a number from /history."))?;
         if idx == 0 || idx > runs.len() {
-            return Err(format!("History index {idx} out of range (1..={}).", runs.len()));
+            return Err(format!(
+                "History index {idx} out of range (1..={}).",
+                runs.len()
+            ));
         }
         history::print_run_detail(&runs[idx - 1]);
         return Ok(());
@@ -978,32 +1110,59 @@ fn handle_eval(config_override: Option<&Path>, args: &[String]) -> Result<(), St
         match args[i].as_str() {
             "--job" => {
                 i += 1;
-                filter.job = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+                filter.job = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --job".to_string())?,
+                );
             }
             "--agent" => {
                 i += 1;
-                filter.agent = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent".to_string())?);
+                filter.agent = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent".to_string())?,
+                );
             }
             "--model" => {
                 i += 1;
-                filter.model = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model".to_string())?);
+                filter.model = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --model".to_string())?,
+                );
             }
             "--prompt-version" => {
                 i += 1;
-                filter.prompt_version = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-version".to_string())?);
+                filter.prompt_version = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --prompt-version".to_string())?,
+                );
             }
             "--since" => {
                 i += 1;
-                filter.since = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --since".to_string())?);
+                filter.since = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --since".to_string())?,
+                );
             }
             "--limit" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --limit".to_string())?;
-                filter.limit = Some(raw.parse().map_err(|_| "--limit must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --limit".to_string())?;
+                filter.limit = Some(
+                    raw.parse()
+                        .map_err(|_| "--limit must be a positive integer.".to_string())?,
+                );
             }
             "--group-by" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --group-by".to_string())?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --group-by".to_string())?;
                 filter.group_by = eval::GroupBy::parse(raw)?;
             }
             "--include-reused" => filter.include_reused = true,
@@ -1048,40 +1207,77 @@ fn handle_compare(config_override: Option<&Path>, args: &[String]) -> Result<(),
         match args[i].as_str() {
             "--agent-a" => {
                 i += 1;
-                agent_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent-a".to_string())?);
+                agent_a = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent-a".to_string())?,
+                );
             }
             "--agent-b" => {
                 i += 1;
-                agent_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --agent-b".to_string())?);
+                agent_b = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --agent-b".to_string())?,
+                );
             }
             "--model-a" => {
                 i += 1;
-                model_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model-a".to_string())?);
+                model_a = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --model-a".to_string())?,
+                );
             }
             "--model-b" => {
                 i += 1;
-                model_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --model-b".to_string())?);
+                model_b = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --model-b".to_string())?,
+                );
             }
             "--prompt-a" => {
                 i += 1;
-                prompt_a = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-a".to_string())?);
+                prompt_a = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --prompt-a".to_string())?,
+                );
             }
             "--prompt-b" => {
                 i += 1;
-                prompt_b = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --prompt-b".to_string())?);
+                prompt_b = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --prompt-b".to_string())?,
+                );
             }
             "--job" => {
                 i += 1;
-                job = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --job".to_string())?);
+                job = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --job".to_string())?,
+                );
             }
             "--since" => {
                 i += 1;
-                since = Some(args.get(i).cloned().ok_or_else(|| "Missing value for --since".to_string())?);
+                since = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "Missing value for --since".to_string())?,
+                );
             }
             "--limit" => {
                 i += 1;
-                let raw = args.get(i).ok_or_else(|| "Missing value for --limit".to_string())?;
-                limit = Some(raw.parse().map_err(|_| "--limit must be a positive integer.".to_string())?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --limit".to_string())?;
+                limit = Some(
+                    raw.parse()
+                        .map_err(|_| "--limit must be a positive integer.".to_string())?,
+                );
             }
             "--include-reused" => include_reused = true,
             "--json" => json_output = true,
@@ -1162,7 +1358,9 @@ fn handle_compare(config_override: Option<&Path>, args: &[String]) -> Result<(),
             }
         }
     } else {
-        return Err("Usage: /compare <A> <B> [--json] or /compare --agent-a <a> --agent-b <b>".to_string());
+        return Err(
+            "Usage: /compare <A> <B> [--json] or /compare --agent-a <a> --agent-b <b>".to_string(),
+        );
     };
 
     if json_output {

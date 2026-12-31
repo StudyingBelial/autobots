@@ -328,11 +328,7 @@ fn parse_inline_spec(val: &Value) -> Result<InlineJobSpec, String> {
         .map_err(|e| format!("Invalid 'spec' object: {e}"))
 }
 
-fn call_tool(
-    config_override: Option<&Path>,
-    name: &str,
-    args: &Value,
-) -> Result<Value, String> {
+fn call_tool(config_override: Option<&Path>, name: &str, args: &Value) -> Result<Value, String> {
     let cfg_path = resolve_config_path(config_override)?;
     let cfg = load_config(&cfg_path)?;
 
@@ -342,7 +338,8 @@ fn call_tool(
             Ok(json!({ "jobs_dir": cfg.jobs_dir, "jobs": jobs }))
         }
         "autobots_list_agents" => {
-            let list = agents::list_agents_multi(Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
+            let list =
+                agents::list_agents_multi(Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
             let items: Vec<Value> = list
                 .iter()
                 .map(|a| {
@@ -385,13 +382,14 @@ fn call_tool(
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "autobots_run_job" => {
-            let materialized_job_dir = if let Some(spec_val) = args.get("spec").filter(|v| !v.is_null()) {
-                let spec = parse_inline_spec(spec_val)?;
-                let init = orchestrate::materialize_spec(&cfg, &spec, None, None, false, true)?;
-                Some(init.job_dir)
-            } else {
-                None
-            };
+            let materialized_job_dir =
+                if let Some(spec_val) = args.get("spec").filter(|v| !v.is_null()) {
+                    let spec = parse_inline_spec(spec_val)?;
+                    let init = orchestrate::materialize_spec(&cfg, &spec, None, None, false, true)?;
+                    Some(init.job_dir)
+                } else {
+                    None
+                };
             let effective_job = materialized_job_dir
                 .as_deref()
                 .or_else(|| opt_str(args, "job"))
@@ -467,7 +465,8 @@ fn call_tool(
         "autobots_status" => {
             let logs_root = Path::new(&cfg.logs_dir);
             if let Some(target) = opt_str(args, "target") {
-                let state = orchestrate::resolve_job_state(logs_root, target, opt_u32(args, "run"))?;
+                let state =
+                    orchestrate::resolve_job_state(logs_root, target, opt_u32(args, "run"))?;
                 if opt_bool(args, "compact").unwrap_or(false) && state.state == "finished" {
                     let compact = orchestrate::read_compact_handoff(&state)?;
                     return serde_json::to_value(&compact).map_err(|e| e.to_string());
@@ -481,11 +480,8 @@ fn call_tool(
         "autobots_cancel" => {
             let target = opt_str(args, "target")
                 .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
-            let state = orchestrate::cancel_job(
-                Path::new(&cfg.logs_dir),
-                target,
-                opt_u32(args, "run"),
-            )?;
+            let state =
+                orchestrate::cancel_job(Path::new(&cfg.logs_dir), target, opt_u32(args, "run"))?;
             serde_json::to_value(&state).map_err(|e| e.to_string())
         }
         "autobots_logs" => {
@@ -562,7 +558,12 @@ fn call_tool(
                 PathBuf::from(&cfg.logs_dir)
             };
             let frontier_events = crate::telemetry::load_frontier_metrics(&base_dir);
-            let report = eval::compute_eval_report_with_frontier(&runs, &filter, &frontier_events, &cfg.model_prices);
+            let report = eval::compute_eval_report_with_frontier(
+                &runs,
+                &filter,
+                &frontier_events,
+                &cfg.model_prices,
+            );
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "autobots_compare" => {
@@ -609,8 +610,8 @@ fn call_tool(
             } else {
                 let sa = opt_str(args, "a")
                     .ok_or_else(|| "Provide 'a' and 'b' or cohort filter args.".to_string())?;
-                let sb = opt_str(args, "b")
-                    .ok_or_else(|| "Provide both 'a' and 'b'.".to_string())?;
+                let sb =
+                    opt_str(args, "b").ok_or_else(|| "Provide both 'a' and 'b'.".to_string())?;
                 let ra = eval::resolve_run_selector(&runs, sa)
                     .ok_or_else(|| format!("Run selector '{sa}' not found."))?;
                 let rb = eval::resolve_run_selector(&runs, sb)
@@ -758,7 +759,10 @@ pub fn handle_jsonrpc_message_mode(
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let tool_args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             if lean && !is_lean_tool(tool_name) {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -774,7 +778,8 @@ pub fn handle_jsonrpc_message_mode(
             }
             match call_tool(config_override, tool_name, &tool_args) {
                 Ok(val) => {
-                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -853,11 +858,9 @@ mod tests {
         );
         assert!(notif.is_none());
 
-        let tools = handle_jsonrpc_message(
-            None,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
-        )
-        .unwrap();
+        let tools =
+            handle_jsonrpc_message(None, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+                .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
         assert!(list.iter().any(|t| t["name"] == "autobots_run_job"));
         assert!(list.iter().any(|t| t["name"] == "autobots_status"));
@@ -895,7 +898,10 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, vec!["delegate", "result", "apply", "autobots_improve"]);
+        assert_eq!(
+            names,
+            vec!["delegate", "result", "apply", "autobots_improve"]
+        );
 
         let blocked = handle_jsonrpc_message_mode(
             None,

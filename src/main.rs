@@ -34,7 +34,11 @@ use std::process::ExitCode;
 // --- cli ---
 
 #[derive(Parser)]
-#[command(name = "autobots", version, about = "Native Windows job orchestrator for Pi agents")]
+#[command(
+    name = "autobots",
+    version,
+    about = "Native Windows job orchestrator for Pi agents"
+)]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -432,7 +436,10 @@ enum ProfileAction {
     },
 }
 
-fn handle_config_cli(config_override: Option<&std::path::Path>, action: Option<ConfigAction>) -> Result<(), String> {
+fn handle_config_cli(
+    config_override: Option<&std::path::Path>,
+    action: Option<ConfigAction>,
+) -> Result<(), String> {
     let cfg_path = config::resolve_config_path(config_override)?;
     let mut cfg = config::load_config(&cfg_path)?;
 
@@ -456,7 +463,10 @@ fn handle_config_cli(config_override: Option<&std::path::Path>, action: Option<C
                         serde_json::Value::String(cfg_path.to_string_lossy().to_string()),
                     );
                 }
-                println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
             } else {
                 config::print_config(&cfg, &cfg_path);
             }
@@ -533,7 +543,10 @@ fn handle_jobs_cli(config_override: Option<&std::path::Path>, json: bool) -> Res
             "jobs_dir": cfg.jobs_dir,
             "jobs": jobs,
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
         return Ok(());
     }
     println!("Jobs directory: {}", cfg.jobs_dir);
@@ -550,7 +563,10 @@ fn handle_jobs_cli(config_override: Option<&std::path::Path>, json: bool) -> Res
 fn handle_agents_cli(config_override: Option<&std::path::Path>, json: bool) -> Result<(), String> {
     let cfg_path = config::resolve_config_path(config_override)?;
     let cfg = config::load_config(&cfg_path)?;
-    let list = agents::list_agents_multi(std::path::Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
+    let list = agents::list_agents_multi(
+        std::path::Path::new(&cfg.agents_dir),
+        &cfg.extra_agents_dirs,
+    );
     if json {
         let items: Vec<serde_json::Value> = list
             .iter()
@@ -569,7 +585,10 @@ fn handle_agents_cli(config_override: Option<&std::path::Path>, json: bool) -> R
             "extra_agents_dirs": cfg.extra_agents_dirs,
             "agents": items,
         });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
         return Ok(());
     }
     println!("Base agents directory: {}", cfg.agents_dir);
@@ -586,23 +605,36 @@ fn handle_agents_cli(config_override: Option<&std::path::Path>, json: bool) -> R
     Ok(())
 }
 
-fn handle_history_cli(config_override: Option<&std::path::Path>, index: Option<usize>, json: bool) -> Result<(), String> {
+fn handle_history_cli(
+    config_override: Option<&std::path::Path>,
+    index: Option<usize>,
+    json: bool,
+) -> Result<(), String> {
     let cfg_path = config::resolve_config_path(config_override)?;
     let cfg = config::load_config(&cfg_path)?;
     let runs = history::collect_runs(std::path::Path::new(&cfg.logs_dir));
 
     if let Some(idx) = index {
         if idx == 0 || idx > runs.len() {
-            return Err(format!("History index {idx} out of range (1..={}).", runs.len()));
+            return Err(format!(
+                "History index {idx} out of range (1..={}).",
+                runs.len()
+            ));
         }
         if json {
-            println!("{}", serde_json::to_string_pretty(&runs[idx - 1]).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&runs[idx - 1]).map_err(|e| e.to_string())?
+            );
         } else {
             history::print_run_detail(&runs[idx - 1]);
         }
     } else if json {
         let out = serde_json::json!({ "runs": runs });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
     } else {
         history::print_runs(&runs);
     }
@@ -642,7 +674,12 @@ fn handle_eval_cli(
         std::path::PathBuf::from(&cfg.logs_dir)
     };
     let frontier_events = telemetry::load_frontier_metrics(&base_dir);
-    let report = eval::compute_eval_report_with_frontier(&runs, &filter, &frontier_events, &cfg.model_prices);
+    let report = eval::compute_eval_report_with_frontier(
+        &runs,
+        &filter,
+        &frontier_events,
+        &cfg.model_prices,
+    );
     if json {
         println!(
             "{}",
@@ -683,8 +720,18 @@ fn handle_compare_cli(
         || prompt_b.is_some();
 
     let report = if has_cohort_flags {
-        let label_a = cohort_label("A", agent_a.as_deref(), model_a.as_deref(), prompt_a.as_deref());
-        let label_b = cohort_label("B", agent_b.as_deref(), model_b.as_deref(), prompt_b.as_deref());
+        let label_a = cohort_label(
+            "A",
+            agent_a.as_deref(),
+            model_a.as_deref(),
+            prompt_a.as_deref(),
+        );
+        let label_b = cohort_label(
+            "B",
+            agent_b.as_deref(),
+            model_b.as_deref(),
+            prompt_b.as_deref(),
+        );
         let fa = eval::EvalFilter {
             job: job.clone(),
             agent: agent_a,
@@ -971,10 +1018,7 @@ fn handle_init_cli(
     Ok(())
 }
 
-fn handle_init_repo_cli(
-    target_dir: &std::path::Path,
-    json: bool,
-) -> Result<(), String> {
+fn handle_init_repo_cli(target_dir: &std::path::Path, json: bool) -> Result<(), String> {
     let report = folder::init_folder(target_dir)?;
     if json {
         println!(
@@ -1016,12 +1060,11 @@ fn handle_drive_cli(
         Ok(d) => d,
         Err(e) => return emit_json_or_stderr(&e, json),
     };
-    let global_cfg = match config::resolve_config_path(config_override)
-        .and_then(|p| config::load_config(&p))
-    {
-        Ok(c) => c,
-        Err(e) => return emit_json_or_stderr(&e, json),
-    };
+    let global_cfg =
+        match config::resolve_config_path(config_override).and_then(|p| config::load_config(&p)) {
+            Ok(c) => c,
+            Err(e) => return emit_json_or_stderr(&e, json),
+        };
     let tc = match deps::ensure_dependencies_ex(false, true) {
         Ok(t) => t,
         Err(e) => return emit_json_or_stderr(&e, json),
@@ -1066,14 +1109,20 @@ fn handle_drive_cli(
                     println!("  test_commit: {tc_sha}");
                 }
                 if let Some(ref qid) = rep.question_id {
-                    println!("  question ({qid}): {}", rep.question.as_deref().unwrap_or(""));
+                    println!(
+                        "  question ({qid}): {}",
+                        rep.question.as_deref().unwrap_or("")
+                    );
                 }
                 if let Some(ref diff) = rep.test_diff {
                     if !diff.trim().is_empty() {
                         println!("\n{diff}");
                     }
                 }
-                println!("  spent_usd: ${:.4} (unconfirmed: ${:.4})", rep.spent_usd, rep.unconfirmed_usd);
+                println!(
+                    "  spent_usd: ${:.4} (unconfirmed: ${:.4})",
+                    rep.spent_usd, rep.unconfirmed_usd
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1081,11 +1130,7 @@ fn handle_drive_cli(
     }
 }
 
-fn handle_approve_cli(
-    issue: &str,
-    repo: Option<&std::path::Path>,
-    json: bool,
-) -> ExitCode {
+fn handle_approve_cli(issue: &str, repo: Option<&std::path::Path>, json: bool) -> ExitCode {
     let repo_dir = match resolve_repo_dir(repo) {
         Ok(d) => d,
         Err(e) => return emit_json_or_stderr(&e, json),
@@ -1125,7 +1170,10 @@ fn handle_answer_cli(
                     Err(e) => return emit_json_or_stderr(&e.to_string(), true),
                 }
             } else {
-                println!("Recorded answer for #{issue} ({question_id}) -> {:?}.", state.status);
+                println!(
+                    "Recorded answer for #{issue} ({question_id}) -> {:?}.",
+                    state.status
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1133,11 +1181,7 @@ fn handle_answer_cli(
     }
 }
 
-fn handle_show_cli(
-    issue: &str,
-    repo: Option<&std::path::Path>,
-    json: bool,
-) -> ExitCode {
+fn handle_show_cli(issue: &str, repo: Option<&std::path::Path>, json: bool) -> ExitCode {
     let repo_dir = match resolve_repo_dir(repo) {
         Ok(d) => d,
         Err(e) => return emit_json_or_stderr(&e, json),
@@ -1152,7 +1196,10 @@ fn handle_show_cli(
             } else {
                 println!("Issue #{}: {:?}", rep.issue_id, rep.state.status);
                 if let Some(ref qid) = rep.state.question_id {
-                    println!("  open_question ({qid}): {}", rep.state.question.as_deref().unwrap_or(""));
+                    println!(
+                        "  open_question ({qid}): {}",
+                        rep.state.question.as_deref().unwrap_or("")
+                    );
                 }
                 if let Some(ref r) = rep.state.reason {
                     println!("  reason: {r}");
@@ -1162,7 +1209,10 @@ fn handle_show_cli(
                 } else if rep.approval_valid == Some(true) {
                     println!("  approval: valid");
                 }
-                println!("  spent_usd: ${:.4} (unconfirmed: ${:.4})", rep.state.spent_usd, rep.state.unconfirmed_usd);
+                println!(
+                    "  spent_usd: ${:.4} (unconfirmed: ${:.4})",
+                    rep.state.spent_usd, rep.state.unconfirmed_usd
+                );
                 println!("  events: {}", rep.events_count);
                 for (task, status) in &rep.state.tasks {
                     println!("  task {task}: {status:?}");
@@ -1174,11 +1224,7 @@ fn handle_show_cli(
     }
 }
 
-fn handle_close_cli(
-    issue: &str,
-    repo: Option<&std::path::Path>,
-    json: bool,
-) -> ExitCode {
+fn handle_close_cli(issue: &str, repo: Option<&std::path::Path>, json: bool) -> ExitCode {
     let repo_dir = match resolve_repo_dir(repo) {
         Ok(d) => d,
         Err(e) => return emit_json_or_stderr(&e, json),
@@ -1199,11 +1245,7 @@ fn handle_close_cli(
     }
 }
 
-fn handle_check_cli(
-    dir: Option<&std::path::Path>,
-    strict: bool,
-    json: bool,
-) -> ExitCode {
+fn handle_check_cli(dir: Option<&std::path::Path>, strict: bool, json: bool) -> ExitCode {
     let target = match dir {
         Some(p) => p.to_path_buf(),
         None => match std::env::current_dir() {
@@ -1237,10 +1279,11 @@ fn handle_validate_cli(
     handoff: Option<&str>,
     json: bool,
 ) -> ExitCode {
-    let cfg = match config::resolve_config_path(config_override).and_then(|p| config::load_config(&p)) {
-        Ok(c) => c,
-        Err(e) => return emit_json_or_stderr(&e, json),
-    };
+    let cfg =
+        match config::resolve_config_path(config_override).and_then(|p| config::load_config(&p)) {
+            Ok(c) => c,
+            Err(e) => return emit_json_or_stderr(&e, json),
+        };
     let spec = match spec_arg {
         Some(sa) => match orchestrate::read_spec_input(sa) {
             Ok(s) => Some(s),
@@ -1320,7 +1363,10 @@ fn handle_cancel_cli(
     let cfg = config::load_config(&cfg_path)?;
     let state = orchestrate::cancel_job(std::path::Path::new(&cfg.logs_dir), target, run)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?
+        );
     } else {
         println!("Cancelled job: {}", state.job_id);
         println!("State:         {}", state.state);
@@ -1349,7 +1395,10 @@ fn handle_logs_cli(
         tail,
     )?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_logs_report(&report);
     }
@@ -1377,7 +1426,10 @@ fn handle_diff_cli(
         max_lines,
     )?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         orchestrate::print_diff_report(&report);
     }
@@ -1395,18 +1447,19 @@ fn handle_feedback_cli(
     let cfg_path = config::resolve_config_path(config_override)?;
     let cfg = config::load_config(&cfg_path)?;
     let ledger = trust::ledger_path(&cfg);
-    let task_type = trust::find_task_type_for_job(&ledger, job_id)?
-        .ok_or_else(|| format!("Job '{job_id}' not found in trust ledger ({}).", ledger.display()))?;
-    let entry = trust::append_feedback_with_reason(
-        &ledger,
-        job_id,
-        &task_type,
-        verdict,
-        reason,
-        None,
-    )?;
+    let task_type = trust::find_task_type_for_job(&ledger, job_id)?.ok_or_else(|| {
+        format!(
+            "Job '{job_id}' not found in trust ledger ({}).",
+            ledger.display()
+        )
+    })?;
+    let entry =
+        trust::append_feedback_with_reason(&ledger, job_id, &task_type, verdict, reason, None)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "Recorded feedback '{}' for {} (task_type={}) in {}",
@@ -1434,7 +1487,9 @@ fn main() -> ExitCode {
             | Some(Commands::Diff { json: true, .. })
             | Some(Commands::Health { json: true })
             | Some(Commands::History { json: true, .. })
-            | Some(Commands::Config { action: Some(ConfigAction::Show { json: true }) })
+            | Some(Commands::Config {
+                action: Some(ConfigAction::Show { json: true })
+            })
             | Some(Commands::Jobs { json: true })
             | Some(Commands::Agents { json: true })
             | Some(Commands::Eval { json: true, .. })
@@ -1640,7 +1695,13 @@ fn main() -> ExitCode {
             verdict,
             reason,
             json,
-        }) => match handle_feedback_cli(cli.config.as_deref(), &job_id, &verdict, reason.as_deref(), json) {
+        }) => match handle_feedback_cli(
+            cli.config.as_deref(),
+            &job_id,
+            &verdict,
+            reason.as_deref(),
+            json,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => emit_json_or_stderr(&err, json),
         },
@@ -1851,7 +1912,11 @@ fn main() -> ExitCode {
                             Ok(cfg) => {
                                 let out = runner::check_model_health_json(&cfg);
                                 let ok = out.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&out)
+                                        .unwrap_or_else(|_| out.to_string())
+                                );
                                 if ok {
                                     Ok(())
                                 } else {

@@ -10,15 +10,18 @@ use std::time::Duration;
 
 // --- early task card validation (paths, command, sandboxed supplied-test fail-first) ---
 
-fn ensure_within_root(root_canon: &Path, candidate: &Path, label: &str, raw: &str) -> Result<(), String> {
+fn ensure_within_root(
+    root_canon: &Path,
+    candidate: &Path,
+    label: &str,
+    raw: &str,
+) -> Result<(), String> {
     if candidate.exists() {
         let canon = candidate
             .canonicalize()
             .map_err(|e| format!("refused: failed to resolve {label} '{raw}': {e}"))?;
         if !canon.starts_with(root_canon) {
-            return Err(format!(
-                "refused: {label} '{raw}' escapes repository root"
-            ));
+            return Err(format!("refused: {label} '{raw}' escapes repository root"));
         }
         return Ok(());
     }
@@ -29,9 +32,7 @@ fn ensure_within_root(root_canon: &Path, candidate: &Path, label: &str, raw: &st
                 .canonicalize()
                 .map_err(|e| format!("refused: failed to resolve {label} '{raw}': {e}"))?;
             if !canon.starts_with(root_canon) {
-                return Err(format!(
-                    "refused: {label} '{raw}' escapes repository root"
-                ));
+                return Err(format!("refused: {label} '{raw}' escapes repository root"));
             }
             return Ok(());
         }
@@ -184,9 +185,26 @@ fn is_shell_builtin_or_cmdlet(tok: &str) -> bool {
         {
             return matches!(
                 verb,
-                "get" | "set" | "test" | "new" | "remove" | "start" | "stop" | "invoke"
-                    | "select" | "where" | "foreach" | "write" | "read" | "out" | "measure"
-                    | "compare" | "assert" | "format" | "convertto" | "convertfrom"
+                "get"
+                    | "set"
+                    | "test"
+                    | "new"
+                    | "remove"
+                    | "start"
+                    | "stop"
+                    | "invoke"
+                    | "select"
+                    | "where"
+                    | "foreach"
+                    | "write"
+                    | "read"
+                    | "out"
+                    | "measure"
+                    | "compare"
+                    | "assert"
+                    | "format"
+                    | "convertto"
+                    | "convertfrom"
             );
         }
     }
@@ -399,7 +417,10 @@ pub fn check_test_write_overlap(
 }
 
 #[allow(dead_code)]
-pub fn classify_protected_path(rel_path: &str, accept_test_files: &[String]) -> Option<&'static str> {
+pub fn classify_protected_path(
+    rel_path: &str,
+    accept_test_files: &[String],
+) -> Option<&'static str> {
     classify_protected_path_with_access(rel_path, accept_test_files, None)
 }
 
@@ -447,7 +468,11 @@ pub fn classify_protected_path_with_access(
         || norm.starts_with(".buildkite/")
         || matches!(
             file_name,
-            ".gitlab-ci.yml" | "azure-pipelines.yml" | "jenkinsfile" | ".travis.yml" | "appveyor.yml"
+            ".gitlab-ci.yml"
+                | "azure-pipelines.yml"
+                | "jenkinsfile"
+                | ".travis.yml"
+                | "appveyor.yml"
         )
     {
         return Some("ci");
@@ -539,11 +564,8 @@ pub fn stage_supplied_tests(
             .map_err(|e| format!("Failed to write supplied test '{}': {e}", rel))?;
         staged.push(rel);
     }
-    let _ = git::commit_worktree_changes(
-        git_exe,
-        wt_dir,
-        "autobots: stage supplied acceptance tests",
-    )?;
+    let _ =
+        git::commit_worktree_changes(git_exe, wt_dir, "autobots: stage supplied acceptance tests")?;
     Ok(staged)
 }
 
@@ -593,7 +615,9 @@ pub fn check_protected_paths_with_access(
         if status.starts_with('R') && parts.len() >= 3 {
             let old_path = parts[1].replace('\\', "/");
             let new_path = parts[2].replace('\\', "/");
-            if let Some(cat) = classify_protected_path_with_access(&old_path, accept_test_files, access) {
+            if let Some(cat) =
+                classify_protected_path_with_access(&old_path, accept_test_files, access)
+            {
                 let key = format!("R:{old_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -603,7 +627,9 @@ pub fn check_protected_paths_with_access(
                     });
                 }
             }
-            if let Some(cat) = classify_protected_path_with_access(&new_path, accept_test_files, access) {
+            if let Some(cat) =
+                classify_protected_path_with_access(&new_path, accept_test_files, access)
+            {
                 let key = format!("R:{new_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -615,7 +641,9 @@ pub fn check_protected_paths_with_access(
             }
         } else if status.starts_with('C') && parts.len() >= 3 {
             let new_path = parts[2].replace('\\', "/");
-            if let Some(cat) = classify_protected_path_with_access(&new_path, accept_test_files, access) {
+            if let Some(cat) =
+                classify_protected_path_with_access(&new_path, accept_test_files, access)
+            {
                 let key = format!("C:{new_path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -634,7 +662,8 @@ pub fn check_protected_paths_with_access(
                 Some('T') => "type_changed",
                 _ => "changed",
             };
-            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access) {
+            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access)
+            {
                 let key = format!("{change}:{path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -659,7 +688,8 @@ pub fn check_protected_paths_with_access(
             if path.is_empty() {
                 continue;
             }
-            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access) {
+            if let Some(cat) = classify_protected_path_with_access(&path, accept_test_files, access)
+            {
                 let key = format!("untracked:{path}:{cat}");
                 if seen.insert(key) {
                     violations.push(ProtectedViolation {
@@ -712,7 +742,11 @@ pub fn evaluate_pre_worker(
 }
 
 fn parse_leading_u64(s: &str) -> Option<u64> {
-    let digits: String = s.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = s
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     if digits.is_empty() {
         None
     } else {
@@ -749,10 +783,18 @@ pub fn parse_test_counts(stdout: &str, stderr: &str) -> Option<(u64, u64)> {
             for part in rest.split(';') {
                 let p = part.trim();
                 if let Some(before) = p.strip_suffix(" passed") {
-                    let n = before.split_whitespace().last().and_then(parse_leading_u64).unwrap_or(0);
+                    let n = before
+                        .split_whitespace()
+                        .last()
+                        .and_then(parse_leading_u64)
+                        .unwrap_or(0);
                     rust_passed += n;
                 } else if let Some(before) = p.strip_suffix(" failed") {
-                    let n = before.split_whitespace().last().and_then(parse_leading_u64).unwrap_or(0);
+                    let n = before
+                        .split_whitespace()
+                        .last()
+                        .and_then(parse_leading_u64)
+                        .unwrap_or(0);
                     rust_failed += n;
                 }
             }
@@ -885,7 +927,10 @@ pub fn verify_required_cases(cases: &[String], stdout: &str, stderr: &str) -> Ve
         return Vec::new();
     }
     let combined = format!("{stdout}\n{stderr}");
-    let lines: Vec<String> = combined.lines().map(|l| l.trim().to_ascii_lowercase()).collect();
+    let lines: Vec<String> = combined
+        .lines()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .collect();
     let mut missing = Vec::new();
     for case in cases {
         let needle = case.trim().to_ascii_lowercase();
@@ -958,11 +1003,8 @@ pub fn evaluate_post_worker(
 
     let is_tests_from_cases = task_type.trim().eq_ignore_ascii_case("tests_from_cases");
     if is_tests_from_cases || !accept.cases.is_empty() {
-        let missing = verify_required_cases(
-            &accept.cases,
-            &post_result.stdout,
-            &post_result.stderr,
-        );
+        let missing =
+            verify_required_cases(&accept.cases, &post_result.stdout, &post_result.stderr);
         if !missing.is_empty() {
             return AcceptanceOutcome {
                 passed: false,
@@ -1104,8 +1146,13 @@ fn is_rust_mod_decl(trimmed: &str) -> bool {
     let Some(r) = rest else {
         return false;
     };
-    let name = r.split(|c: char| matches!(c, ';' | ' ' | '{')).next().unwrap_or("");
-    !name.is_empty() && name != "tests" && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    let name = r
+        .split(|c: char| matches!(c, ';' | ' ' | '{'))
+        .next()
+        .unwrap_or("");
+    !name.is_empty()
+        && name != "tests"
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_public_api_line(file_path: &str, raw_line: &str) -> bool {
@@ -1167,7 +1214,10 @@ fn is_public_api_line(file_path: &str, raw_line: &str) -> bool {
     }
     if lower_path.ends_with(".py") {
         // Only top-level non-private defs/classes (no leading indentation).
-        if let Some(rest) = raw_line.strip_prefix("def ").or_else(|| raw_line.strip_prefix("class ")) {
+        if let Some(rest) = raw_line
+            .strip_prefix("def ")
+            .or_else(|| raw_line.strip_prefix("class "))
+        {
             return !rest.starts_with('_');
         }
         return false;
@@ -1228,10 +1278,10 @@ fn is_new_dependency_line(file_path: &str, trimmed: &str, section: &str) -> bool
                     || section == "peerDependencies"
                     || section == "optionalDependencies")
         }
-        "pyproject.toml" => {
-            section.contains("dependencies") && trimmed.starts_with('"')
+        "pyproject.toml" => section.contains("dependencies") && trimmed.starts_with('"'),
+        "go.mod" => {
+            trimmed.starts_with("require ") || (section == "require" && !trimmed.starts_with(')'))
         }
-        "go.mod" => trimmed.starts_with("require ") || (section == "require" && !trimmed.starts_with(')')),
         n if n == "requirements.txt" || (n.starts_with("requirements-") && n.ends_with(".txt")) => {
             !trimmed.starts_with('-')
         }
@@ -1343,9 +1393,7 @@ pub fn check_architecture(
     let module_links = if !link_hits.is_empty() {
         ArchStatus::Flagged(link_hits)
     } else if !codegraph_available {
-        ArchStatus::Unverified(
-            "codegraph unavailable; cross-module links unverified".to_string(),
-        )
+        ArchStatus::Unverified("codegraph unavailable; cross-module links unverified".to_string())
     } else {
         ArchStatus::Pass
     };
@@ -1400,10 +1448,18 @@ pub fn check_architecture_worktree(
     }
     let diff = git::git_cmd(git_exe, wt_dir, &["diff", "-U3", base_sha])?;
     if !diff.success {
-        return Err(format!("git diff failed against '{base_sha}': {}", diff.stderr));
+        return Err(format!(
+            "git diff failed against '{base_sha}': {}",
+            diff.stderr
+        ));
     }
     let added_vec: Vec<String> = added_files.into_iter().collect();
-    Ok(check_architecture(allow, &added_vec, &diff.stdout, codegraph_available))
+    Ok(check_architecture(
+        allow,
+        &added_vec,
+        &diff.stdout,
+        codegraph_available,
+    ))
 }
 
 #[cfg(test)]
@@ -1420,7 +1476,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("autobots-gate-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let git_exe = PathBuf::from("git");
-        assert!(git::git_cmd(&git_exe, &dir, &["init", "-b", "main"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["init", "-b", "main"])
+                .unwrap()
+                .success
+        );
         let _ = git::git_cmd(&git_exe, &dir, &["config", "user.name", "Test"]);
         let _ = git::git_cmd(&git_exe, &dir, &["config", "user.email", "test@local"]);
         fs::create_dir_all(dir.join("src")).unwrap();
@@ -1428,18 +1488,34 @@ mod tests {
         fs::create_dir_all(dir.join(".github/workflows")).unwrap();
         fs::write(dir.join("src/parser.rs"), "pub fn parse() {}\n").unwrap();
         fs::write(dir.join("tests/parser_test.rs"), "#[test] fn ok() {}\n").unwrap();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
         fs::write(dir.join("Cargo.lock"), "# lock\n").unwrap();
         fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
         fs::write(dir.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
         fs::write(dir.join("gate.json"), "{}\n").unwrap();
-        assert!(git::git_cmd(&git_exe, &dir, &["add", "-A"]).unwrap().success);
-        assert!(git::git_cmd(&git_exe, &dir, &["commit", "-m", "base"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["add", "-A"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["commit", "-m", "base"])
+                .unwrap()
+                .success
+        );
         (dir, git_exe)
     }
 
     fn head_sha(git_exe: &Path, dir: &Path) -> String {
-        git::git_cmd(git_exe, dir, &["rev-parse", "HEAD"]).unwrap().stdout.trim().to_string()
+        git::git_cmd(git_exe, dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string()
     }
 
     #[test]
@@ -1471,7 +1547,9 @@ mod tests {
 
         // Safe edit passes.
         fs::write(dir.join("src/parser.rs"), "pub fn parse() { let _ = 1; }\n").unwrap();
-        assert!(check_protected_paths(&git_exe, &dir, &base, &tests).unwrap().is_empty());
+        assert!(check_protected_paths(&git_exe, &dir, &base, &tests)
+            .unwrap()
+            .is_empty());
 
         // Edit each protected category.
         for (rel, expected_cat) in [
@@ -1487,7 +1565,8 @@ mod tests {
             fs::write(&full, format!("{orig}# tampered\n")).unwrap();
             let v = check_protected_paths(&git_exe, &dir, &base, &tests).unwrap();
             assert!(
-                v.iter().any(|x| x.path == rel && x.category == expected_cat),
+                v.iter()
+                    .any(|x| x.path == rel && x.category == expected_cat),
                 "expected violation for {rel} ({expected_cat}), got {v:?}"
             );
             fs::write(&full, orig).unwrap();
@@ -1505,8 +1584,16 @@ mod tests {
         fs::write(dir.join("vendor/lib.rs"), "pub fn v() {}\n").unwrap();
         fs::write(dir.join("migrations/001.sql"), "CREATE TABLE t (id INT);\n").unwrap();
         fs::write(dir.join(".env"), "FOO=bar\n").unwrap();
-        assert!(git::git_cmd(&git_exe, &dir, &["add", "-A"]).unwrap().success);
-        assert!(git::git_cmd(&git_exe, &dir, &["commit", "-m", "add access targets"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["add", "-A"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["commit", "-m", "add access targets"])
+                .unwrap()
+                .success
+        );
         let base = head_sha(&git_exe, &dir);
         let access = AccessConfig::default();
 
@@ -1519,9 +1606,11 @@ mod tests {
             let full = dir.join(rel);
             let orig = fs::read_to_string(&full).unwrap();
             fs::write(&full, format!("{orig}# edited\n")).unwrap();
-            let v = check_protected_paths_with_access(&git_exe, &dir, &base, &[], Some(&access)).unwrap();
+            let v = check_protected_paths_with_access(&git_exe, &dir, &base, &[], Some(&access))
+                .unwrap();
             assert!(
-                v.iter().any(|x| x.path == rel && x.category == expected_cat),
+                v.iter()
+                    .any(|x| x.path == rel && x.category == expected_cat),
                 "expected violation for {rel} ({expected_cat}), got {v:?}"
             );
             fs::write(&full, orig).unwrap();
@@ -1537,7 +1626,9 @@ mod tests {
 
         fs::remove_file(dir.join("tests/parser_test.rs")).unwrap();
         let v = check_protected_paths(&git_exe, &dir, &base, &tests).unwrap();
-        assert!(v.iter().any(|x| x.path == "tests/parser_test.rs" && x.change == "deleted"));
+        assert!(v
+            .iter()
+            .any(|x| x.path == "tests/parser_test.rs" && x.change == "deleted"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1547,17 +1638,37 @@ mod tests {
         let base = head_sha(&git_exe, &dir);
         let tests = vec!["tests/parser_test.rs".to_string()];
 
-        assert!(git::git_cmd(&git_exe, &dir, &["mv", "Cargo.lock", "Cargo.lock.bak"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["mv", "Cargo.lock", "Cargo.lock.bak"])
+                .unwrap()
+                .success
+        );
         let v = check_protected_paths(&git_exe, &dir, &base, &tests).unwrap();
-        assert!(v.iter().any(|x| x.path == "Cargo.lock" && x.category == "lockfile"));
+        assert!(v
+            .iter()
+            .any(|x| x.path == "Cargo.lock" && x.category == "lockfile"));
 
         // Renaming an innocent file onto a protected path also fails.
-        assert!(git::git_cmd(&git_exe, &dir, &["mv", "Cargo.lock.bak", "Cargo.lock"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["mv", "Cargo.lock.bak", "Cargo.lock"])
+                .unwrap()
+                .success
+        );
         fs::write(dir.join("notes.txt"), "hi\n").unwrap();
-        assert!(git::git_cmd(&git_exe, &dir, &["add", "notes.txt"]).unwrap().success);
-        assert!(git::git_cmd(&git_exe, &dir, &["mv", "notes.txt", "Makefile"]).unwrap().success);
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["add", "notes.txt"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git::git_cmd(&git_exe, &dir, &["mv", "notes.txt", "Makefile"])
+                .unwrap()
+                .success
+        );
         let v = check_protected_paths(&git_exe, &dir, &base, &tests).unwrap();
-        assert!(v.iter().any(|x| x.path == "Makefile" && x.category == "build_script"));
+        assert!(v
+            .iter()
+            .any(|x| x.path == "Makefile" && x.category == "build_script"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1573,12 +1684,17 @@ mod tests {
         let staged = stage_supplied_tests(&git_exe, &dir, &supplied).unwrap();
         assert_eq!(staged, vec!["tests/new_case.rs"]);
         let after = head_sha(&git_exe, &dir);
-        assert_ne!(before, after, "supplied test must be committed before snapshot");
+        assert_ne!(
+            before, after,
+            "supplied test must be committed before snapshot"
+        );
 
         // Now modifying the newly committed supplied test fails the gate.
         fs::write(dir.join("tests/new_case.rs"), "#[test] fn weakened() {}\n").unwrap();
         let v = check_protected_paths(&git_exe, &dir, &after, &staged).unwrap();
-        assert!(v.iter().any(|x| x.path == "tests/new_case.rs" && x.category == "acceptance_test"));
+        assert!(v
+            .iter()
+            .any(|x| x.path == "tests/new_case.rs" && x.category == "acceptance_test"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1606,11 +1722,20 @@ mod tests {
     fn lint_fix_and_supplied_test_must_fail_before_and_pass_after() {
         let lint_accept = mk_accept(vec![], vec![]);
         assert!(requires_pre_worker_failure("lint_fix", &lint_accept));
-        assert!(evaluate_pre_worker("lint_fix", &lint_accept, &mk_result(Some(1), "", "warning")).is_ok());
-        assert!(evaluate_pre_worker("lint_fix", &lint_accept, &mk_result(Some(0), "", "")).is_err());
+        assert!(
+            evaluate_pre_worker("lint_fix", &lint_accept, &mk_result(Some(1), "", "warning"))
+                .is_ok()
+        );
+        assert!(
+            evaluate_pre_worker("lint_fix", &lint_accept, &mk_result(Some(0), "", "")).is_err()
+        );
 
         // Compiler/linter passing output (no test runner markers) must pass post-worker.
-        let lint_post = evaluate_post_worker("lint_fix", &lint_accept, &mk_result(Some(0), "", "Finished `dev` profile"));
+        let lint_post = evaluate_post_worker(
+            "lint_fix",
+            &lint_accept,
+            &mk_result(Some(0), "", "Finished `dev` profile"),
+        );
         assert!(lint_post.passed);
         assert!(!lint_post.zero_tests);
 
@@ -1622,9 +1747,22 @@ mod tests {
             }],
             vec![],
         );
-        assert!(requires_pre_worker_failure("pattern_edit", &supplied_accept));
-        assert!(evaluate_pre_worker("pattern_edit", &supplied_accept, &mk_result(Some(0), "", "")).is_err());
-        assert!(evaluate_pre_worker("pattern_edit", &supplied_accept, &mk_result(Some(101), "", "FAILED")).is_ok());
+        assert!(requires_pre_worker_failure(
+            "pattern_edit",
+            &supplied_accept
+        ));
+        assert!(evaluate_pre_worker(
+            "pattern_edit",
+            &supplied_accept,
+            &mk_result(Some(0), "", "")
+        )
+        .is_err());
+        assert!(evaluate_pre_worker(
+            "pattern_edit",
+            &supplied_accept,
+            &mk_result(Some(101), "", "FAILED")
+        )
+        .is_ok());
         let post_ok = evaluate_post_worker(
             "pattern_edit",
             &supplied_accept,
@@ -1659,7 +1797,8 @@ mod tests {
             assert_eq!(pass.tests_passed, Some(14));
             assert_eq!(pass.tests_total, Some(14));
 
-            let fail = evaluate_post_worker(task_type, &accept, &mk_result(Some(101), "", "test failed"));
+            let fail =
+                evaluate_post_worker(task_type, &accept, &mk_result(Some(101), "", "test failed"));
             assert!(!fail.passed);
             assert!(fail.reason.unwrap().contains("exit 101"));
         }
@@ -1669,15 +1808,30 @@ mod tests {
     fn tests_from_cases_requires_every_case_to_appear_and_run() {
         let accept = mk_accept(vec![], vec!["case_empty", "case_invalid"]);
         let all_ran = "running 2 tests\ntest case_empty ... ok\ntest case_invalid ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;";
-        assert!(evaluate_post_worker("tests_from_cases", &accept, &mk_result(Some(0), all_ran, "")).passed);
+        assert!(
+            evaluate_post_worker(
+                "tests_from_cases",
+                &accept,
+                &mk_result(Some(0), all_ran, "")
+            )
+            .passed
+        );
 
         let missing_one = "running 1 test\ntest case_empty ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;";
-        let res = evaluate_post_worker("tests_from_cases", &accept, &mk_result(Some(0), missing_one, ""));
+        let res = evaluate_post_worker(
+            "tests_from_cases",
+            &accept,
+            &mk_result(Some(0), missing_one, ""),
+        );
         assert!(!res.passed);
         assert_eq!(res.missing_cases, vec!["case_invalid"]);
 
         let ignored_one = "running 2 tests\ntest case_empty ... ok\ntest case_invalid ... ignored\ntest result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;";
-        let res = evaluate_post_worker("tests_from_cases", &accept, &mk_result(Some(0), ignored_one, ""));
+        let res = evaluate_post_worker(
+            "tests_from_cases",
+            &accept,
+            &mk_result(Some(0), ignored_one, ""),
+        );
         assert!(!res.passed);
         assert_eq!(res.missing_cases, vec!["case_invalid"]);
     }
@@ -1707,42 +1861,68 @@ mod tests {
         assert_eq!(r.tests_total, Some(2));
 
         // Other runners.
-        assert!(detect_zero_tests("collected 0 items\nno tests ran in 0.01s", ""));
+        assert!(detect_zero_tests(
+            "collected 0 items\nno tests ran in 0.01s",
+            ""
+        ));
         assert!(detect_zero_tests("", "Ran 0 tests in 0.000s\n\nOK"));
         assert!(detect_zero_tests("? pkg [no tests to run]", ""));
         assert!(detect_zero_tests("# tests 0\n# pass 0\n", ""));
-        assert!(detect_zero_tests("No test files found, exiting with code 0", ""));
+        assert!(detect_zero_tests(
+            "No test files found, exiting with code 0",
+            ""
+        ));
     }
 
     #[test]
     fn arch_new_dependencies_pass_and_fail_fixtures() {
         let allow = AllowSpec::default();
         let clean_diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-fn x() {}\n+fn x() { let _ = 1; }\n";
-        assert_eq!(check_architecture(&allow, &[], clean_diff, true).new_dependencies, ArchStatus::Pass);
+        assert_eq!(
+            check_architecture(&allow, &[], clean_diff, true).new_dependencies,
+            ArchStatus::Pass
+        );
 
         let cargo_diff = "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -1,2 +1,3 @@\n [dependencies]\n serde = \"1\"\n+serde_yaml = \"0.9\"\n";
-        assert!(check_architecture(&allow, &[], cargo_diff, true).new_dependencies.is_flagged());
+        assert!(check_architecture(&allow, &[], cargo_diff, true)
+            .new_dependencies
+            .is_flagged());
 
-        let allowed = AllowSpec { new_dependency: true, ..AllowSpec::default() };
-        assert_eq!(check_architecture(&allowed, &[], cargo_diff, true).new_dependencies, ArchStatus::Allowed);
+        let allowed = AllowSpec {
+            new_dependency: true,
+            ..AllowSpec::default()
+        };
+        assert_eq!(
+            check_architecture(&allowed, &[], cargo_diff, true).new_dependencies,
+            ArchStatus::Allowed
+        );
     }
 
     #[test]
     fn arch_new_files_or_modules_pass_and_fail_fixtures() {
         let allow = AllowSpec::default();
         let clean_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-fn p() {}\n+fn p() { let _ = 0; }\n";
-        assert_eq!(check_architecture(&allow, &[], clean_diff, true).new_files_or_modules, ArchStatus::Pass);
+        assert_eq!(
+            check_architecture(&allow, &[], clean_diff, true).new_files_or_modules,
+            ArchStatus::Pass
+        );
 
-        assert!(check_architecture(&allow, &["src/new_helper.rs".to_string()], "", true)
-            .new_files_or_modules
-            .is_flagged());
+        assert!(
+            check_architecture(&allow, &["src/new_helper.rs".to_string()], "", true)
+                .new_files_or_modules
+                .is_flagged()
+        );
 
-        let mod_diff = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,1 +1,2 @@\n mod config;\n+mod sneaky;\n";
+        let mod_diff =
+            "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,1 +1,2 @@\n mod config;\n+mod sneaky;\n";
         assert!(check_architecture(&allow, &[], mod_diff, true)
             .new_files_or_modules
             .is_flagged());
 
-        let allowed = AllowSpec { new_files: true, ..AllowSpec::default() };
+        let allowed = AllowSpec {
+            new_files: true,
+            ..AllowSpec::default()
+        };
         assert_eq!(
             check_architecture(&allowed, &["src/new_helper.rs".to_string()], mod_diff, true)
                 .new_files_or_modules,
@@ -1768,7 +1948,10 @@ mod tests {
             .public_api_or_schema
             .is_flagged());
 
-        let allowed = AllowSpec { public_api_change: true, ..AllowSpec::default() };
+        let allowed = AllowSpec {
+            public_api_change: true,
+            ..AllowSpec::default()
+        };
         assert_eq!(
             check_architecture(&allowed, &[], pub_diff, true).public_api_or_schema,
             ArchStatus::Allowed
@@ -1778,7 +1961,8 @@ mod tests {
     #[test]
     fn arch_module_links_and_codegraph_unverified_fixtures() {
         let allow = AllowSpec::default();
-        let clean_diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-let x = 1;\n+let x = 2;\n";
+        let clean_diff =
+            "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-let x = 1;\n+let x = 2;\n";
 
         // Passing fixture when codegraph is available.
         let with_cg = check_architecture(&allow, &[], clean_diff, true);
@@ -1801,23 +1985,24 @@ mod tests {
     #[test]
     fn validate_card_paths_and_accept_cmd_reject_bad_cards() {
         let (dir, _git_exe) = make_temp_repo("validate-early");
-        let base_card = |bounds: Vec<&str>, test_files: Vec<&str>, cmd: &str, new_files: bool| TaskCard {
-            task_type: "pattern_edit".to_string(),
-            goal: "Update parser".to_string(),
-            symbols: vec![],
-            decisions: vec![],
-            write_bounds: bounds.into_iter().map(str::to_string).collect(),
-            accept: AcceptSpec {
-                cmd: cmd.to_string(),
-                test_files: test_files.into_iter().map(str::to_string).collect(),
-                supplied_tests: vec![],
-                cases: vec![],
-            },
-            allow: AllowSpec {
-                new_files,
-                ..AllowSpec::default()
-            },
-        };
+        let base_card =
+            |bounds: Vec<&str>, test_files: Vec<&str>, cmd: &str, new_files: bool| TaskCard {
+                task_type: "pattern_edit".to_string(),
+                goal: "Update parser".to_string(),
+                symbols: vec![],
+                decisions: vec![],
+                write_bounds: bounds.into_iter().map(str::to_string).collect(),
+                accept: AcceptSpec {
+                    cmd: cmd.to_string(),
+                    test_files: test_files.into_iter().map(str::to_string).collect(),
+                    supplied_tests: vec![],
+                    cases: vec![],
+                },
+                allow: AllowSpec {
+                    new_files,
+                    ..AllowSpec::default()
+                },
+            };
 
         // Missing write_bounds path rejected when new_files=false, allowed when true.
         let missing_wb = base_card(vec!["src/missing.rs"], vec![], "echo ok", false);
@@ -1828,22 +2013,34 @@ mod tests {
         assert!(validate_card_paths(&dir, &allow_new).is_ok());
 
         // Missing accept.test_files rejected.
-        let missing_tf = base_card(vec!["src/parser.rs"], vec!["tests/nope.rs"], "echo ok", false);
+        let missing_tf = base_card(
+            vec!["src/parser.rs"],
+            vec!["tests/nope.rs"],
+            "echo ok",
+            false,
+        );
         assert!(validate_card_paths(&dir, &missing_tf)
             .unwrap_err()
             .contains("accept.test_files"));
 
         // Valid paths pass.
-        let ok_card = base_card(vec!["src/parser.rs"], vec!["tests/parser_test.rs"], "echo ok", false);
+        let ok_card = base_card(
+            vec!["src/parser.rs"],
+            vec!["tests/parser_test.rs"],
+            "echo ok",
+            false,
+        );
         assert!(validate_card_paths(&dir, &ok_card).is_ok());
 
         // Unbalanced quotes and nonexistent executable rejected.
         assert!(validate_accept_cmd(&dir, "echo \"unclosed")
             .unwrap_err()
             .contains("unbalanced quotes"));
-        assert!(validate_accept_cmd(&dir, "definitely_missing_test_runner_xyz --all")
-            .unwrap_err()
-            .contains("not found"));
+        assert!(
+            validate_accept_cmd(&dir, "definitely_missing_test_runner_xyz --all")
+                .unwrap_err()
+                .contains("not found")
+        );
         assert!(validate_accept_cmd(&dir, "echo ok").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }

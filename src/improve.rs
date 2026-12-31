@@ -48,8 +48,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
     fs::write(&tmp, format!("{raw}\n"))
         .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
     let _ = fs::remove_file(path);
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -262,8 +261,7 @@ pub fn load_discarded_hashes(base_dir: &Path) -> BTreeSet<String> {
 
 pub fn record_discarded(base_dir: &Path, entry: &DiscardedChange) -> Result<(), String> {
     let dir = improve_dir(base_dir);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let path = discarded_path(base_dir);
     let mut file = OpenOptions::new()
         .create(true)
@@ -286,10 +284,7 @@ pub fn cluster_causes(
     resolved: &[String],
     holdout_ids: &BTreeSet<String>,
 ) -> Vec<CauseCluster> {
-    let resolved_set: BTreeSet<String> = resolved
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let resolved_set: BTreeSet<String> = resolved.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut map: BTreeMap<String, (usize, Vec<String>, Vec<Value>)> = BTreeMap::new();
 
     for r in records {
@@ -303,7 +298,9 @@ pub fn cluster_causes(
         if resolved_set.contains(&cause.to_ascii_lowercase()) {
             continue;
         }
-        let entry = map.entry(cause).or_insert_with(|| (0, Vec::new(), Vec::new()));
+        let entry = map
+            .entry(cause)
+            .or_insert_with(|| (0, Vec::new(), Vec::new()));
         entry.0 += 1;
         entry.1.push(r.job_id.clone());
         // Cap evidence at 3 items and never leak held-out failure details to diagnose.
@@ -328,16 +325,18 @@ pub fn cluster_causes(
 
     for entry in ledger_entries {
         if let LedgerEntry::Feedback(fb) = entry {
-            if matches!(fb.verdict, FeedbackVerdict::Rejected | FeedbackVerdict::FixedLater) {
-                let raw_reason = fb
-                    .reason
-                    .as_deref()
-                    .unwrap_or(fb.verdict.as_str());
+            if matches!(
+                fb.verdict,
+                FeedbackVerdict::Rejected | FeedbackVerdict::FixedLater
+            ) {
+                let raw_reason = fb.reason.as_deref().unwrap_or(fb.verdict.as_str());
                 let cause = telemetry::normalize_failure_cause(raw_reason);
                 if resolved_set.contains(&cause.to_ascii_lowercase()) {
                     continue;
                 }
-                let e = map.entry(cause).or_insert_with(|| (0, Vec::new(), Vec::new()));
+                let e = map
+                    .entry(cause)
+                    .or_insert_with(|| (0, Vec::new(), Vec::new()));
                 e.0 += 1;
                 e.1.push(fb.job_id.clone());
                 if e.2.len() < 3 && !holdout_ids.contains(&fb.job_id) {
@@ -369,7 +368,11 @@ pub fn cluster_causes(
 
 // --- main loop step (`autobots_improve`) ---
 
-fn finish_session(base_dir: &Path, session: &mut ImproveSession, reason: impl Into<String>) -> Value {
+fn finish_session(
+    base_dir: &Path,
+    session: &mut ImproveSession,
+    reason: impl Into<String>,
+) -> Value {
     let reason_str = reason.into();
     session.phase = ImprovePhase::Done;
     session.stop_reason = Some(reason_str.clone());
@@ -515,7 +518,9 @@ fn apply_replay_decision(
             let _ = start_watch_window(cfg, base_dir, promoted.id, pending.baseline_version);
             let records = telemetry::collect_job_telemetry(Path::new(&cfg.logs_dir));
             let ledger = trust::load_entries(&trust::ledger_path(cfg)).unwrap_or_default();
-            Ok(build_diagnose_response(cfg, base_dir, session, &records, &ledger))
+            Ok(build_diagnose_response(
+                cfg, base_dir, session, &records, &ledger,
+            ))
         }
         PromoteDecision::Discard { reason } => {
             let entry = DiscardedChange {
@@ -532,7 +537,9 @@ fn apply_replay_decision(
             session.active_cause = None;
             let records = telemetry::collect_job_telemetry(Path::new(&cfg.logs_dir));
             let ledger = trust::load_entries(&trust::ledger_path(cfg)).unwrap_or_default();
-            Ok(build_diagnose_response(cfg, base_dir, session, &records, &ledger))
+            Ok(build_diagnose_response(
+                cfg, base_dir, session, &records, &ledger,
+            ))
         }
         PromoteDecision::Judge {
             job_id,
@@ -584,11 +591,7 @@ fn apply_replay_decision(
 /// Core `autobots_improve` entrypoint invoked by MCP (both full and `--lean` mode).
 /// Uses the provided replay runner callback so both real worker replay and deterministic
 /// tests share the exact same state machine and promote rules.
-pub fn step_improve<F>(
-    cfg: &Config,
-    req: &ImproveRequest,
-    replay_exec: F,
-) -> Result<Value, String>
+pub fn step_improve<F>(cfg: &Config, req: &ImproveRequest, replay_exec: F) -> Result<Value, String>
 where
     F: FnMut(&replay::ReplayCase, &versions::StoreVersion, usize) -> replay::SingleRunOutcome,
 {
@@ -788,8 +791,8 @@ where
                     }
                 }));
             }
-            let picked_candidate = (choice == "a" && pj.a_is_candidate)
-                || (choice == "b" && !pj.a_is_candidate);
+            let picked_candidate =
+                (choice == "a" && pj.a_is_candidate) || (choice == "b" && !pj.a_is_candidate);
             if picked_candidate {
                 let promoted = versions::promote_version(&base_dir, pj.candidate_version)?;
                 session.kept.push(KeptChange {
@@ -848,12 +851,7 @@ pub fn default_replay_executor(
         .last()
         .map(|a| a.diff.clone())
         .unwrap_or_default();
-    let tokens = case
-        .record
-        .attempts
-        .last()
-        .map(|a| a.tokens)
-        .unwrap_or(0);
+    let tokens = case.record.attempts.last().map(|a| a.tokens).unwrap_or(0);
     replay::SingleRunOutcome {
         passed,
         security_violation,
@@ -1074,19 +1072,25 @@ mod tests {
         let (dir, cfg) = temp_cfg("fix_weak_prompt");
         seed_failures(Path::new(&cfg.logs_dir), "missing_status", 3);
 
-        let r1 = step_improve(&cfg, &ImproveRequest {
-            session: None,
-            action: None,
-            edits: BTreeMap::new(),
-            reason: None,
-            choice: None,
-        }, replay::SingleRunOutcome {
-            passed: false,
-            security_violation: false,
-            diff: String::new(),
-            tokens: 0,
-            error: None,
-        }.clone_exec()).unwrap();
+        let r1 = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: None,
+                action: None,
+                edits: BTreeMap::new(),
+                reason: None,
+                choice: None,
+            },
+            replay::SingleRunOutcome {
+                passed: false,
+                security_violation: false,
+                diff: String::new(),
+                tokens: 0,
+                error: None,
+            }
+            .clone_exec(),
+        )
+        .unwrap();
         assert_eq!(r1["status"], "diagnose");
         assert_eq!(r1["cause"], "missing_status");
         let sid = r1["session"].as_str().unwrap().to_string();
@@ -1096,35 +1100,45 @@ mod tests {
             "agents/cinis/AGENTS.md".to_string(),
             "strong prompt: always end with STATUS: PASS".to_string(),
         );
-        let r2 = step_improve(&cfg, &ImproveRequest {
-            session: Some(sid.clone()),
-            action: Some("submit".to_string()),
-            edits,
-            reason: Some("instruct worker to emit status".to_string()),
-            choice: None,
-        }, default_replay_executor).unwrap();
+        let r2 = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: Some(sid.clone()),
+                action: Some("submit".to_string()),
+                edits,
+                reason: Some("instruct worker to emit status".to_string()),
+                choice: None,
+            },
+            default_replay_executor,
+        )
+        .unwrap();
         assert_eq!(r2["status"], "running");
 
-        let r3 = step_improve(&cfg, &ImproveRequest {
-            session: Some(sid),
-            action: Some("continue".to_string()),
-            edits: BTreeMap::new(),
-            reason: None,
-            choice: None,
-        }, |case, ver, _| {
-            let improved = ver
-                .files
-                .get("agents/cinis/AGENTS.md")
-                .map(|s| s.contains("STATUS: PASS"))
-                .unwrap_or(false);
-            replay::SingleRunOutcome {
-                passed: case.role == replay::ReplayCaseRole::Success || improved,
-                security_violation: false,
-                diff: "diff".to_string(),
-                tokens: 50,
-                error: None,
-            }
-        }).unwrap();
+        let r3 = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: Some(sid),
+                action: Some("continue".to_string()),
+                edits: BTreeMap::new(),
+                reason: None,
+                choice: None,
+            },
+            |case, ver, _| {
+                let improved = ver
+                    .files
+                    .get("agents/cinis/AGENTS.md")
+                    .map(|s| s.contains("STATUS: PASS"))
+                    .unwrap_or(false);
+                replay::SingleRunOutcome {
+                    passed: case.role == replay::ReplayCaseRole::Success || improved,
+                    security_violation: false,
+                    diff: "diff".to_string(),
+                    tokens: 50,
+                    error: None,
+                }
+            },
+        )
+        .unwrap();
         assert_eq!(r3["status"], "done");
         assert_eq!(r3["kept"].as_array().unwrap().len(), 1);
         assert!(fs::read_to_string(dir.join("agents/cinis/AGENTS.md"))
@@ -1159,49 +1173,76 @@ mod tests {
         let (dir, cfg) = temp_cfg("blind_judge");
         seed_failures(Path::new(&cfg.logs_dir), "acceptance_test_failed", 3);
 
-        let r1 = step_improve(&cfg, &ImproveRequest {
-            session: None,
-            action: None,
-            edits: BTreeMap::new(),
-            reason: None,
-            choice: None,
-        }, default_replay_executor).unwrap();
+        let r1 = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: None,
+                action: None,
+                edits: BTreeMap::new(),
+                reason: None,
+                choice: None,
+            },
+            default_replay_executor,
+        )
+        .unwrap();
         let sid = r1["session"].as_str().unwrap().to_string();
 
         let mut edits = BTreeMap::new();
-        edits.insert("agents/cinis/AGENTS.md".to_string(), "cleaner prompt".to_string());
-        let _ = step_improve(&cfg, &ImproveRequest {
-            session: Some(sid.clone()),
-            action: Some("submit".to_string()),
-            edits,
-            reason: Some("cleaner diff".to_string()),
-            choice: None,
-        }, default_replay_executor).unwrap();
+        edits.insert(
+            "agents/cinis/AGENTS.md".to_string(),
+            "cleaner prompt".to_string(),
+        );
+        let _ = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: Some(sid.clone()),
+                action: Some("submit".to_string()),
+                edits,
+                reason: Some("cleaner diff".to_string()),
+                choice: None,
+            },
+            default_replay_executor,
+        )
+        .unwrap();
 
-        let r_judge = step_improve(&cfg, &ImproveRequest {
-            session: Some(sid.clone()),
-            action: Some("continue".to_string()),
-            edits: BTreeMap::new(),
-            reason: None,
-            choice: None,
-        }, |case, ver, _| replay::SingleRunOutcome {
-            passed: case.role == replay::ReplayCaseRole::Success,
-            security_violation: false,
-            diff: if ver.id > 1 { "new cleaner diff".into() } else { "old messy diff".into() },
-            tokens: 10,
-            error: None,
-        }).unwrap();
+        let r_judge = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: Some(sid.clone()),
+                action: Some("continue".to_string()),
+                edits: BTreeMap::new(),
+                reason: None,
+                choice: None,
+            },
+            |case, ver, _| replay::SingleRunOutcome {
+                passed: case.role == replay::ReplayCaseRole::Success,
+                security_violation: false,
+                diff: if ver.id > 1 {
+                    "new cleaner diff".into()
+                } else {
+                    "old messy diff".into()
+                },
+                tokens: 10,
+                error: None,
+            },
+        )
+        .unwrap();
         assert_eq!(r_judge["status"], "judge");
         assert!(r_judge["diff_a"].is_string());
         assert!(r_judge["diff_b"].is_string());
 
-        let r_done = step_improve(&cfg, &ImproveRequest {
-            session: Some(sid),
-            action: Some("judge".to_string()),
-            edits: BTreeMap::new(),
-            reason: None,
-            choice: Some("a".to_string()),
-        }, default_replay_executor).unwrap();
+        let r_done = step_improve(
+            &cfg,
+            &ImproveRequest {
+                session: Some(sid),
+                action: Some("judge".to_string()),
+                edits: BTreeMap::new(),
+                reason: None,
+                choice: Some("a".to_string()),
+            },
+            default_replay_executor,
+        )
+        .unwrap();
         assert_eq!(r_done["status"], "done");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1209,11 +1250,16 @@ mod tests {
 }
 
 trait TestOutcomeExt {
-    fn clone_exec(self) -> impl FnMut(&replay::ReplayCase, &versions::StoreVersion, usize) -> replay::SingleRunOutcome;
+    fn clone_exec(
+        self,
+    ) -> impl FnMut(&replay::ReplayCase, &versions::StoreVersion, usize) -> replay::SingleRunOutcome;
 }
 
 impl TestOutcomeExt for replay::SingleRunOutcome {
-    fn clone_exec(self) -> impl FnMut(&replay::ReplayCase, &versions::StoreVersion, usize) -> replay::SingleRunOutcome {
+    fn clone_exec(
+        self,
+    ) -> impl FnMut(&replay::ReplayCase, &versions::StoreVersion, usize) -> replay::SingleRunOutcome
+    {
         move |_, _, _| self.clone()
     }
 }

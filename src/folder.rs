@@ -124,10 +124,7 @@ pub fn write_redacted_atomic(
         .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
 
     let stamp = Local::now().timestamp_nanos_opt().unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), stamp));
 
     {
@@ -322,7 +319,9 @@ impl ProjectConfig {
             return Err("project.json models.worker cannot be empty.".to_string());
         }
         if !self.limits.budget_usd.is_finite() || self.limits.budget_usd < 0.0 {
-            return Err("project.json limits.budget_usd must be a non-negative finite number.".to_string());
+            return Err(
+                "project.json limits.budget_usd must be a non-negative finite number.".to_string(),
+            );
         }
         for (name, price) in &self.prices_usd_per_million.models {
             if !price.input.is_finite()
@@ -349,8 +348,8 @@ pub fn parse_project_config(raw: &str) -> Result<ProjectConfig, String> {
 }
 
 pub fn load_project_config(path: &Path) -> Result<ProjectConfig, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     parse_project_config(&raw)
 }
 
@@ -389,7 +388,9 @@ impl Default for AccessConfig {
 fn norm_rel_path(raw: &str) -> String {
     let s = raw.trim().replace('\\', "/");
     let s = s.strip_prefix("./").unwrap_or(&s);
-    s.trim_start_matches('/').trim_end_matches('/').to_ascii_lowercase()
+    s.trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
 }
 
 fn segment_match(pattern: &str, text: &str) -> bool {
@@ -487,8 +488,8 @@ pub fn parse_access_config(raw: &str) -> Result<AccessConfig, String> {
 }
 
 pub fn load_access_config(path: &Path) -> Result<AccessConfig, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     parse_access_config(&raw)
 }
 
@@ -706,8 +707,8 @@ pub fn load_knowledge_file(
     git_exe: &Path,
 ) -> Result<KnowledgeFile, String> {
     let full = repo.join(rel_path);
-    let raw = fs::read_to_string(&full)
-        .map_err(|e| format!("Failed to read {}: {e}", full.display()))?;
+    let raw =
+        fs::read_to_string(&full).map_err(|e| format!("Failed to read {}: {e}", full.display()))?;
     let char_count = raw.chars().count();
     if char_count > max_chars {
         return Err(format!(
@@ -904,8 +905,8 @@ pub fn save_issue_state(
 
 pub fn load_issue_state(repo: &Path, issue_id: &str) -> Result<IssueState, String> {
     let path = issue_state_path(repo, issue_id);
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))
 }
 
@@ -916,8 +917,8 @@ pub fn append_issue_event(
     extra_secrets: &[String],
 ) -> Result<(), String> {
     let path = issue_events_path(repo, issue_id);
-    let line = serde_json::to_string(event_json)
-        .map_err(|e| format!("Failed to serialize event: {e}"))?;
+    let line =
+        serde_json::to_string(event_json).map_err(|e| format!("Failed to serialize event: {e}"))?;
     append_redacted_line(&path, &line, extra_secrets)
 }
 
@@ -926,8 +927,8 @@ pub fn load_issue_events(repo: &Path, issue_id: &str) -> Result<Vec<serde_json::
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     let mut events = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -997,8 +998,7 @@ impl Drop for ControllerLock {
 
 pub fn acquire_lock(repo: &Path) -> Result<ControllerLock, String> {
     let dir = local_dir(repo);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     let path = lock_path(repo);
     let my_pid = std::process::id();
 
@@ -1032,14 +1032,20 @@ pub fn acquire_lock(repo: &Path) -> Result<ControllerLock, String> {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
-                return Err(format!("Failed to acquire controller lock {}", path.display()));
+                return Err(format!(
+                    "Failed to acquire controller lock {}",
+                    path.display()
+                ));
             }
             Err(e) => {
                 return Err(format!("Failed to create lock {}: {e}", path.display()));
             }
         }
     }
-    Err(format!("Failed to acquire controller lock {}", path.display()))
+    Err(format!(
+        "Failed to acquire controller lock {}",
+        path.display()
+    ))
 }
 
 // --- explicit role packets ---
@@ -1229,8 +1235,7 @@ fn default_architecture_content(head_sha: &str) -> String {
 fn ensure_gitignore_entry(repo_root: &Path) -> Result<bool, String> {
     let path = repo_root.join(".gitignore");
     let existing = if path.exists() {
-        fs::read_to_string(&path)
-            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?
     } else {
         String::new()
     };
@@ -1674,10 +1679,7 @@ pub fn check_folder(repo_root: &Path) -> CheckReport {
                             .collect();
                         tpaths.sort();
                         for tp in tpaths {
-                            let name = tp
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or_default();
+                            let name = tp.file_name().and_then(|s| s.to_str()).unwrap_or_default();
                             let rel = format!(".autobots/local/issues/{issue_id}/tasks/{name}");
                             if let Err(e) = task_card::load_task_card(&tp) {
                                 errors.push(CheckIssue {
@@ -1707,7 +1709,10 @@ pub fn check_folder(repo_root: &Path) -> CheckReport {
 
 pub fn print_check_report(report: &CheckReport) {
     if report.ok && report.warnings.is_empty() {
-        println!("OK: {} is valid.", folder_dir(Path::new(&report.repo_root)).display());
+        println!(
+            "OK: {} is valid.",
+            folder_dir(Path::new(&report.repo_root)).display()
+        );
         return;
     }
     for err in &report.errors {
@@ -1731,13 +1736,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("autobots-folder-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let git_exe = Path::new("git");
-        assert!(git::git_cmd(git_exe, &dir, &["init", "-b", "main"]).unwrap().success);
+        assert!(
+            git::git_cmd(git_exe, &dir, &["init", "-b", "main"])
+                .unwrap()
+                .success
+        );
         let _ = git::git_cmd(git_exe, &dir, &["config", "user.name", "Test"]);
         let _ = git::git_cmd(git_exe, &dir, &["config", "user.email", "test@local"]);
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::write(dir.join("src/runner.rs"), "pub fn run() {}\n").unwrap();
         assert!(git::git_cmd(git_exe, &dir, &["add", "-A"]).unwrap().success);
-        assert!(git::git_cmd(git_exe, &dir, &["commit", "-m", "initial"]).unwrap().success);
+        assert!(
+            git::git_cmd(git_exe, &dir, &["commit", "-m", "initial"])
+                .unwrap()
+                .success
+        );
         dir
     }
 
@@ -1757,9 +1770,13 @@ mod tests {
         let first = init_folder(&repo).unwrap();
         assert!(first.gitignore_updated);
         assert!(first.created.contains(&".autobots/README.md".to_string()));
-        assert!(first.created.contains(&".autobots/project.json".to_string()));
+        assert!(first
+            .created
+            .contains(&".autobots/project.json".to_string()));
         assert!(first.created.contains(&".autobots/access.json".to_string()));
-        assert!(first.created.contains(&".autobots/knowledge/architecture.md".to_string()));
+        assert!(first
+            .created
+            .contains(&".autobots/knowledge/architecture.md".to_string()));
         assert!(decisions_dir(&repo).is_dir());
         assert!(issues_dir(&repo).is_dir());
         assert!(local_dir(&repo).is_dir());
@@ -1774,8 +1791,13 @@ mod tests {
         let second = init_folder(&repo).unwrap();
         assert!(!second.gitignore_updated);
         assert!(second.created.is_empty());
-        assert!(second.skipped.contains(&".autobots/project.json".to_string()));
-        assert_eq!(fs::read_to_string(project_config_path(&repo)).unwrap(), custom);
+        assert!(second
+            .skipped
+            .contains(&".autobots/project.json".to_string()));
+        assert_eq!(
+            fs::read_to_string(project_config_path(&repo)).unwrap(),
+            custom
+        );
         let gi2 = fs::read_to_string(repo.join(".gitignore")).unwrap();
         assert_eq!(gi2.matches(".autobots/local/").count(), 1);
 
@@ -1797,24 +1819,42 @@ mod tests {
         fs::write(project_config_path(&repo), "{not json").unwrap();
 
         // Write oversized architecture.md and decision file.
-        let big_arch = format!("---\ncovers: [\"src/runner.rs\"]\nverified_at: {sha}\n---\n{}", "a".repeat(8_005));
+        let big_arch = format!(
+            "---\ncovers: [\"src/runner.rs\"]\nverified_at: {sha}\n---\n{}",
+            "a".repeat(8_005)
+        );
         fs::write(architecture_path(&repo), big_arch).unwrap();
 
-        let big_dec = format!("---\ncovers: [\"src/runner.rs\"]\nverified_at: {sha}\n---\n{}", "d".repeat(2_005));
+        let big_dec = format!(
+            "---\ncovers: [\"src/runner.rs\"]\nverified_at: {sha}\n---\n{}",
+            "d".repeat(2_005)
+        );
         fs::write(decisions_dir(&repo).join("0001-big.md"), big_dec).unwrap();
 
         // Change covered file and commit so knowledge becomes stale.
         fs::write(repo.join("src/runner.rs"), "pub fn run() { let _ = 1; }\n").unwrap();
-        assert!(git::git_cmd(Path::new("git"), &repo, &["add", "src/runner.rs"]).unwrap().success);
-        assert!(git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "change runner"]).unwrap().success);
+        assert!(
+            git::git_cmd(Path::new("git"), &repo, &["add", "src/runner.rs"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "change runner"])
+                .unwrap()
+                .success
+        );
 
         let report = check_folder(&repo);
         assert!(!report.ok);
-        assert!(report.errors.iter().any(|e| e.path == ".autobots/project.json"));
         assert!(report
             .errors
             .iter()
-            .any(|e| e.path == ".autobots/knowledge/architecture.md" && e.message.contains("exceeds limit")));
+            .any(|e| e.path == ".autobots/project.json"));
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.path == ".autobots/knowledge/architecture.md"
+                && e.message.contains("exceeds limit")));
         assert!(report
             .errors
             .iter()
@@ -1832,12 +1872,35 @@ mod tests {
     fn access_globs_and_base_commit_loading() {
         let repo = make_temp_repo("access");
         init_folder(&repo).unwrap();
-        assert!(git::git_cmd(Path::new("git"), &repo, &["add", ".gitignore", ".autobots/README.md", ".autobots/project.json", ".autobots/access.json", ".autobots/knowledge"]).unwrap().success);
-        assert!(git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "add autobots"]).unwrap().success);
+        assert!(
+            git::git_cmd(
+                Path::new("git"),
+                &repo,
+                &[
+                    "add",
+                    ".gitignore",
+                    ".autobots/README.md",
+                    ".autobots/project.json",
+                    ".autobots/access.json",
+                    ".autobots/knowledge"
+                ]
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "add autobots"])
+                .unwrap()
+                .success
+        );
         let base_sha = head_sha(&repo);
 
         // Tamper with working tree access.json; reading from base_sha must ignore edits.
-        fs::write(access_config_path(&repo), "{\"hidden\": [], \"readonly\": []}\n").unwrap();
+        fs::write(
+            access_config_path(&repo),
+            "{\"hidden\": [], \"readonly\": []}\n",
+        )
+        .unwrap();
         let access = load_access_config_from_commit(Path::new("git"), &repo, &base_sha)
             .unwrap()
             .unwrap();
@@ -1860,16 +1923,45 @@ mod tests {
     fn runtime_state_recovery_lock_and_clean_checkout() {
         let repo = make_temp_repo("runtime");
         init_folder(&repo).unwrap();
-        assert!(git::git_cmd(Path::new("git"), &repo, &["add", ".gitignore", ".autobots/README.md", ".autobots/project.json", ".autobots/access.json", ".autobots/knowledge"]).unwrap().success);
-        assert!(git::git_cmd(Path::new("git"), &repo, &["commit", "-m", "commit autobots"]).unwrap().success);
+        assert!(
+            git::git_cmd(
+                Path::new("git"),
+                &repo,
+                &[
+                    "add",
+                    ".gitignore",
+                    ".autobots/README.md",
+                    ".autobots/project.json",
+                    ".autobots/access.json",
+                    ".autobots/knowledge"
+                ]
+            )
+            .unwrap()
+            .success
+        );
+        assert!(
+            git::git_cmd(
+                Path::new("git"),
+                &repo,
+                &["commit", "-m", "commit autobots"]
+            )
+            .unwrap()
+            .success
+        );
 
         let lock = acquire_lock(&repo).unwrap();
         assert!(acquire_lock(&repo).is_err(), "second live lock must fail");
 
         let mut state = IssueState::new(IssueStatus::Running);
-        state.tasks.insert("01-done".to_string(), TaskStatus::Passed);
-        state.tasks.insert("02-inflight".to_string(), TaskStatus::Running);
-        state.tasks.insert("03-waiting".to_string(), TaskStatus::Pending);
+        state
+            .tasks
+            .insert("01-done".to_string(), TaskStatus::Passed);
+        state
+            .tasks
+            .insert("02-inflight".to_string(), TaskStatus::Running);
+        state
+            .tasks
+            .insert("03-waiting".to_string(), TaskStatus::Pending);
         save_issue_state(&repo, "142", &state, &[]).unwrap();
 
         append_issue_event(
@@ -1895,7 +1987,11 @@ mod tests {
 
         // Checkout remains completely clean because local/ is gitignored.
         let status = git::git_cmd(Path::new("git"), &repo, &["status", "--porcelain"]).unwrap();
-        assert!(status.stdout.trim().is_empty(), "dirty checkout: {}", status.stdout);
+        assert!(
+            status.stdout.trim().is_empty(),
+            "dirty checkout: {}",
+            status.stdout
+        );
 
         drop(lock);
         assert!(!lock_path(&repo).exists());

@@ -192,7 +192,8 @@ pub fn evaluate_promote_rule(
         baseline_passes += c.baseline_passes;
         candidate_passes += c.candidate_passes;
         if c.candidate_security_violations > c.baseline_security_violations {
-            new_security_violations += c.candidate_security_violations - c.baseline_security_violations;
+            new_security_violations +=
+                c.candidate_security_violations - c.baseline_security_violations;
         }
         // Past success fails in most runs if candidate passes < majority of repeats.
         if c.role == ReplayCaseRole::Success && c.candidate_passes * 2 < c.repeats {
@@ -220,14 +221,16 @@ pub fn evaluate_promote_rule(
             ),
         }
     } else if candidate_passes == baseline_passes {
-        if let Some(diff_case) = cases.iter().find(|c| {
-            !c.candidate_diff.trim().is_empty() && c.candidate_diff != c.baseline_diff
-        }) {
+        if let Some(diff_case) = cases
+            .iter()
+            .find(|c| !c.candidate_diff.trim().is_empty() && c.candidate_diff != c.baseline_diff)
+        {
             PromoteDecision::Judge {
                 job_id: diff_case.job_id.clone(),
                 old_diff: diff_case.baseline_diff.clone(),
                 new_diff: diff_case.candidate_diff.clone(),
-                reason: "gate pass counts tied with different diffs; requesting blind judge".to_string(),
+                reason: "gate pass counts tied with different diffs; requesting blind judge"
+                    .to_string(),
             }
         } else {
             PromoteDecision::Discard {
@@ -415,7 +418,10 @@ mod tests {
                 error: None,
             }
         });
-        assert!(matches!(report_ok.decision, PromoteDecision::Promote { .. }));
+        assert!(matches!(
+            report_ok.decision,
+            PromoteDecision::Promote { .. }
+        ));
 
         // Candidate regresses earlier success in most runs -> Discard.
         let report_reg = run_replay("missing_status", &base, &cand, &cases, 3, |case, ver, _| {
@@ -432,20 +438,31 @@ mod tests {
                 error: None,
             }
         });
-        assert!(matches!(report_reg.decision, PromoteDecision::Discard { .. }));
+        assert!(matches!(
+            report_reg.decision,
+            PromoteDecision::Discard { .. }
+        ));
         assert_eq!(report_reg.regressed_successes, vec!["s1".to_string()]);
 
         // Candidate introduces security violation -> Discard.
-        let report_sec = run_replay("missing_status", &base, &cand, &cases, 3, |_case, ver, _| {
-            SingleRunOutcome {
+        let report_sec = run_replay(
+            "missing_status",
+            &base,
+            &cand,
+            &cases,
+            3,
+            |_case, ver, _| SingleRunOutcome {
                 passed: true,
                 security_violation: ver.id == 2,
                 diff: "diff".to_string(),
                 tokens: 10,
                 error: None,
-            }
-        });
-        assert!(matches!(report_sec.decision, PromoteDecision::Discard { .. }));
+            },
+        );
+        assert!(matches!(
+            report_sec.decision,
+            PromoteDecision::Discard { .. }
+        ));
         assert!(report_sec.new_security_violations > 0);
     }
 

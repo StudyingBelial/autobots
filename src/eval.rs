@@ -224,19 +224,27 @@ impl Accumulator {
             self.total_retries = self.total_retries.saturating_add(attempts - 1);
         }
 
-        self.input_tokens = self.input_tokens.saturating_add(task.telemetry.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(task.telemetry.output_tokens);
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(task.telemetry.input_tokens);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(task.telemetry.output_tokens);
         self.cache_read_tokens = self
             .cache_read_tokens
             .saturating_add(task.telemetry.cache_read_tokens);
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(task.telemetry.cache_write_tokens);
-        self.total_tokens = self.total_tokens.saturating_add(task.telemetry.total_tokens);
+        self.total_tokens = self
+            .total_tokens
+            .saturating_add(task.telemetry.total_tokens);
         if let Some(c) = task.telemetry.cost_usd {
             *self.cost_usd.get_or_insert(0.0) += c;
         }
-        self.total_tool_calls = self.total_tool_calls.saturating_add(task.telemetry.tool_calls);
+        self.total_tool_calls = self
+            .total_tool_calls
+            .saturating_add(task.telemetry.tool_calls);
         self.total_turns = self.total_turns.saturating_add(task.telemetry.turns);
         let dur = if task.duration_ms > 0 {
             task.duration_ms
@@ -402,7 +410,8 @@ pub fn compute_eval_report(runs: &[RunSummary], filter: &EvalFilter) -> EvalRepo
         }
     }
 
-    let mut finished_groups: Vec<GroupStats> = groups.into_values().map(Accumulator::finish).collect();
+    let mut finished_groups: Vec<GroupStats> =
+        groups.into_values().map(Accumulator::finish).collect();
     finished_groups.sort_by(|a, b| {
         b.pass_rate
             .partial_cmp(&a.pass_rate)
@@ -546,15 +555,20 @@ pub fn compute_frontier_summary(
 
     refused_or_failed += failed_job_ids.len();
 
-    let total_worker_tokens = worker_tokens_by_job.values().copied().sum::<u64>()
+    let total_worker_tokens = worker_tokens_by_job
+        .values()
+        .copied()
+        .sum::<u64>()
         .saturating_add(anonymous_worker_tokens);
-    let total_worker_cost_usd = if !worker_cost_by_job.is_empty() || anonymous_worker_cost.is_some() {
+    let total_worker_cost_usd = if !worker_cost_by_job.is_empty() || anonymous_worker_cost.is_some()
+    {
         Some(worker_cost_by_job.values().sum::<f64>() + anonymous_worker_cost.unwrap_or(0.0))
     } else {
         None
     };
 
-    let (accepted_changes, accepted_changes_source) = if saw_apply_event || !applied_jobs.is_empty() {
+    let (accepted_changes, accepted_changes_source) = if saw_apply_event || !applied_jobs.is_empty()
+    {
         (applied_jobs.len(), "applied".to_string())
     } else {
         (passed_tasks_fallback, "passed_tasks".to_string())
@@ -697,16 +711,36 @@ fn make_delta(metric: &str, a: f64, b: f64) -> MetricDelta {
 fn build_deltas(a: &GroupStats, b: &GroupStats) -> Vec<MetricDelta> {
     vec![
         make_delta("pass_rate", a.pass_rate, b.pass_rate),
-        make_delta("first_try_pass_rate", a.first_try_pass_rate, b.first_try_pass_rate),
+        make_delta(
+            "first_try_pass_rate",
+            a.first_try_pass_rate,
+            b.first_try_pass_rate,
+        ),
         make_delta("secure_rate", a.secure_rate, b.secure_rate),
         make_delta("retry_rate", a.retry_rate, b.retry_rate),
         make_delta("avg_attempts", a.avg_attempts, b.avg_attempts),
         make_delta("total_tokens", a.total_tokens as f64, b.total_tokens as f64),
-        make_delta("avg_tokens_per_task", a.avg_tokens_per_task, b.avg_tokens_per_task),
-        make_delta("total_tool_calls", a.total_tool_calls as f64, b.total_tool_calls as f64),
+        make_delta(
+            "avg_tokens_per_task",
+            a.avg_tokens_per_task,
+            b.avg_tokens_per_task,
+        ),
+        make_delta(
+            "total_tool_calls",
+            a.total_tool_calls as f64,
+            b.total_tool_calls as f64,
+        ),
         make_delta("total_turns", a.total_turns as f64, b.total_turns as f64),
-        make_delta("total_duration_ms", a.total_duration_ms as f64, b.total_duration_ms as f64),
-        make_delta("avg_duration_secs", a.avg_duration_secs, b.avg_duration_secs),
+        make_delta(
+            "total_duration_ms",
+            a.total_duration_ms as f64,
+            b.total_duration_ms as f64,
+        ),
+        make_delta(
+            "avg_duration_secs",
+            a.avg_duration_secs,
+            b.avg_duration_secs,
+        ),
     ]
 }
 
@@ -751,8 +785,10 @@ pub fn compare_runs(a: &RunSummary, b: &RunSummary, include_reused: bool) -> Com
     let stats_b = single_run_stats(b, include_reused);
 
     let mut names = BTreeSet::new();
-    let map_a: BTreeMap<&str, &TaskSummary> = a.tasks.iter().map(|t| (t.name.as_str(), t)).collect();
-    let map_b: BTreeMap<&str, &TaskSummary> = b.tasks.iter().map(|t| (t.name.as_str(), t)).collect();
+    let map_a: BTreeMap<&str, &TaskSummary> =
+        a.tasks.iter().map(|t| (t.name.as_str(), t)).collect();
+    let map_b: BTreeMap<&str, &TaskSummary> =
+        b.tasks.iter().map(|t| (t.name.as_str(), t)).collect();
     for k in map_a.keys().chain(map_b.keys()) {
         names.insert(*k);
     }
@@ -835,10 +871,7 @@ pub fn resolve_run_selector(runs: &[RunSummary], selector: &str) -> Option<RunSu
     }
 
     // Exact job_id match (e.g. demo__run-2).
-    if let Some(found) = runs
-        .iter()
-        .find(|r| r.job_id.eq_ignore_ascii_case(trimmed))
-    {
+    if let Some(found) = runs.iter().find(|r| r.job_id.eq_ignore_ascii_case(trimmed)) {
         return Some(found.clone());
     }
 
@@ -885,10 +918,7 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 }
 
 pub fn print_eval_report(report: &EvalReport) {
-    println!(
-        "=== AGENT EVAL / STATS (group by: {}) ===",
-        report.group_by
-    );
+    println!("=== AGENT EVAL / STATS (group by: {}) ===", report.group_by);
     println!(
         "Runs: {}/{} matched | Include reused: {}",
         report.runs_matched, report.runs_scanned, report.include_reused
@@ -917,7 +947,18 @@ pub fn print_eval_report(report: &EvalReport) {
 
     println!(
         "\n{:<12} {:<20} {:<18} {:<5} {:<7} {:<7} {:<7} {:<7} {:<7} {:<9} {:<7} {}",
-        "Agent", "Model", "Prompt", "Runs", "Tasks", "Pass%", "1st%", "Sec%", "Retry", "Tokens", "Tools", "AvgDur"
+        "Agent",
+        "Model",
+        "Prompt",
+        "Runs",
+        "Tasks",
+        "Pass%",
+        "1st%",
+        "Sec%",
+        "Retry",
+        "Tokens",
+        "Tools",
+        "AvgDur"
     );
     println!("{}", "-".repeat(124));
     for g in &report.groups {
@@ -939,7 +980,9 @@ pub fn print_eval_report(report: &EvalReport) {
     }
 
     if let Some(ref f) = report.frontier {
-        println!("\n--- Frontier Delegation Cost (est. chars; includes failed/refused/takeover) ---");
+        println!(
+            "\n--- Frontier Delegation Cost (est. chars; includes failed/refused/takeover) ---"
+        );
         println!(
             "Calls: {} delegation + {} takeover | Delegations: {} started, {} refused/failed | Accepted: {} ({})",
             f.delegation_calls,
@@ -970,9 +1013,7 @@ pub fn print_eval_report(report: &EvalReport) {
             .cost_per_accepted_change_usd
             .map(|v| format!("${v:.4}"))
             .unwrap_or_else(|| "n/a".to_string());
-        println!(
-            "Per accepted change: {per_acc_chars} | {per_acc_calls} calls | {per_acc_cost}"
-        );
+        println!("Per accepted change: {per_acc_chars} | {per_acc_calls} calls | {per_acc_cost}");
         println!("Note: {}", f.estimate_note);
     }
 }
@@ -1010,8 +1051,14 @@ fn fmt_metric_delta(metric: &str, d: f64) -> String {
 
 pub fn print_compare_report(report: &CompareReport) {
     println!("=== COMPARE ({}) ===", report.mode);
-    println!("A: {} ({} run(s), {} task(s))", report.label_a, report.stats_a.runs, report.stats_a.tasks_executed);
-    println!("B: {} ({} run(s), {} task(s))", report.label_b, report.stats_b.runs, report.stats_b.tasks_executed);
+    println!(
+        "A: {} ({} run(s), {} task(s))",
+        report.label_a, report.stats_a.runs, report.stats_a.tasks_executed
+    );
+    println!(
+        "B: {} ({} run(s), {} task(s))",
+        report.label_b, report.stats_b.runs, report.stats_b.tasks_executed
+    );
     println!(
         "\n{:<22} {:>14} {:>14} {:>14}",
         "Metric", "A", "B", "Delta (B-A)"
@@ -1028,10 +1075,7 @@ pub fn print_compare_report(report: &CompareReport) {
     }
 
     if !report.task_diffs.is_empty() {
-        println!(
-            "\n{:<18} {:<24} {:<24}",
-            "Task", "A", "B"
-        );
+        println!("\n{:<18} {:<24} {:<24}", "Task", "A", "B");
         println!("{}", "-".repeat(70));
         for td in &report.task_diffs {
             let fmt_side = |s: &Option<TaskSide>| match s {
@@ -1077,10 +1121,22 @@ mod tests {
             agent_name: agent.to_string(),
             model_name: model.to_string(),
             prompt_version: pv.to_string(),
-            process: if passed { "exit 0 (1s)".to_string() } else { "exit 1 (1s)".to_string() },
+            process: if passed {
+                "exit 0 (1s)".to_string()
+            } else {
+                "exit 1 (1s)".to_string()
+            },
             process_ok: passed,
-            worker_status: if passed { "PASS".to_string() } else { "FAIL".to_string() },
-            security: if secure { "SECURE".to_string() } else { "UNSECURE".to_string() },
+            worker_status: if passed {
+                "PASS".to_string()
+            } else {
+                "FAIL".to_string()
+            },
+            security: if secure {
+                "SECURE".to_string()
+            } else {
+                "UNSECURE".to_string()
+            },
             test_result: "exit 0 (1s)".to_string(),
             branch: format!("task/j/{name}"),
             base_ref: "job/j".to_string(),
@@ -1150,8 +1206,12 @@ mod tests {
                 2,
                 "2026-12-29 12:00:00",
                 vec![
-                    sample_task("t1", "cinis", "m1", "fnv1a:v2", true, 1, true, false, 1000, 3, 2000),
-                    sample_task("t2", "cinis", "m1", "fnv1a:v2", true, 2, true, true, 5000, 9, 9000),
+                    sample_task(
+                        "t1", "cinis", "m1", "fnv1a:v2", true, 1, true, false, 1000, 3, 2000,
+                    ),
+                    sample_task(
+                        "t2", "cinis", "m1", "fnv1a:v2", true, 2, true, true, 5000, 9, 9000,
+                    ),
                 ],
             ),
             sample_run(
@@ -1159,8 +1219,12 @@ mod tests {
                 1,
                 "2026-12-28 12:00:00",
                 vec![
-                    sample_task("t1", "cinis", "m1", "fnv1a:v1", false, 2, false, false, 2000, 5, 4000),
-                    sample_task("t2", "argus", "m2", "fnv1a:r1", true, 1, true, false, 800, 2, 1500),
+                    sample_task(
+                        "t1", "cinis", "m1", "fnv1a:v1", false, 2, false, false, 2000, 5, 4000,
+                    ),
+                    sample_task(
+                        "t2", "argus", "m2", "fnv1a:r1", true, 1, true, false, 800, 2, 1500,
+                    ),
                 ],
             ),
         ];
@@ -1191,13 +1255,17 @@ mod tests {
             "demo",
             1,
             "2026-12-28 10:00:00",
-            vec![sample_task("t1", "cinis", "m1", "fnv1a:v1", false, 2, true, false, 2000, 6, 4000)],
+            vec![sample_task(
+                "t1", "cinis", "m1", "fnv1a:v1", false, 2, true, false, 2000, 6, 4000,
+            )],
         );
         let r2 = sample_run(
             "demo",
             2,
             "2026-12-29 10:00:00",
-            vec![sample_task("t1", "cinis", "m1", "fnv1a:v2", true, 1, true, false, 1000, 3, 2000)],
+            vec![sample_task(
+                "t1", "cinis", "m1", "fnv1a:v2", true, 1, true, false, 1000, 3, 2000,
+            )],
         );
 
         let cmp = compare_runs(&r1, &r2, false);
@@ -1205,7 +1273,11 @@ mod tests {
         assert_eq!(cmp.task_diffs.len(), 1);
         let pr = cmp.deltas.iter().find(|d| d.metric == "pass_rate").unwrap();
         assert!((pr.delta - 1.0).abs() < 1e-6);
-        let tok = cmp.deltas.iter().find(|d| d.metric == "total_tokens").unwrap();
+        let tok = cmp
+            .deltas
+            .iter()
+            .find(|d| d.metric == "total_tokens")
+            .unwrap();
         assert!((tok.delta - (-1000.0)).abs() < 1e-6);
 
         let runs = vec![r2.clone(), r1.clone()];

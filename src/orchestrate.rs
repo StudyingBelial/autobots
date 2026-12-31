@@ -1,7 +1,5 @@
 use crate::agents;
-use crate::config::{
-    effective_base_branch, normalize_stop_condition, Config, DependencyMode,
-};
+use crate::config::{effective_base_branch, normalize_stop_condition, Config, DependencyMode};
 use crate::deps;
 use crate::git::{self, strip_win_prefix};
 use crate::handoff::CompactHandoff;
@@ -297,7 +295,12 @@ pub fn materialize_spec(
     let requested_name = name_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| spec.name.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| {
+            spec.name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let (job_name, job_dir) = if let Some(out_dir) = out_dir_override {
         let n = out_dir
@@ -323,7 +326,9 @@ pub fn materialize_spec(
             }
             None if auto_unique_name => generate_spec_job_name(jobs_dir, None),
             None => {
-                return Err("Job name is required (pass <name> or include 'name' in the spec).".to_string());
+                return Err(
+                    "Job name is required (pass <name> or include 'name' in the spec).".to_string(),
+                );
             }
         };
         let mut candidate = jobs_dir.join(&n);
@@ -394,16 +399,36 @@ pub fn materialize_spec(
         let mut obj = serde_json::Map::new();
         obj.insert("name".to_string(), json!(tname));
         obj.insert("write_bounds".to_string(), json!(bounds));
-        if let Some(ref dep) = task.depends_on.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref dep) = task
+            .depends_on
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("depends_on".to_string(), json!(dep));
         }
-        if let Some(ref a) = task.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref a) = task
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("agent".to_string(), json!(a));
         }
-        if let Some(ref p) = task.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref p) = task
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("provider".to_string(), json!(p));
         }
-        if let Some(ref m) = task.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref m) = task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             obj.insert("model".to_string(), json!(m));
         }
         if let Some(ref tc) = task.test_cmd {
@@ -440,19 +465,44 @@ pub fn materialize_spec(
 
     let mut manifest = serde_json::Map::new();
     manifest.insert("project_dir".to_string(), json!(project_trimmed));
-    if let Some(ref a) = spec.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref a) = spec
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         manifest.insert("agent".to_string(), json!(a));
     }
-    if let Some(ref b) = spec.base_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref b) = spec
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         manifest.insert("base_branch".to_string(), json!(b));
     }
-    if let Some(ref h) = spec.handoff_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref h) = spec
+        .handoff_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         manifest.insert("handoff_dir".to_string(), json!(h));
     }
-    if let Some(ref sc) = spec.setup_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref sc) = spec
+        .setup_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         manifest.insert("setup_cmd".to_string(), json!(sc));
     }
-    if let Some(ref tc) = spec.test_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref tc) = spec
+        .test_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         manifest.insert("test_cmd".to_string(), json!(tc));
     }
     if let Some(to) = spec.task_timeout_secs.filter(|v| *v > 0) {
@@ -503,7 +553,9 @@ pub fn materialize_spec(
     Ok(InitResult {
         job_name,
         job_dir: strip_win_prefix(&job_dir).to_string_lossy().to_string(),
-        manifest_path: strip_win_prefix(&manifest_path).to_string_lossy().to_string(),
+        manifest_path: strip_win_prefix(&manifest_path)
+            .to_string_lossy()
+            .to_string(),
         tasks: task_names,
     })
 }
@@ -603,7 +655,14 @@ pub fn validate_job(
             Some(tc.git)
         }
         Err(e) => {
-            push_check(&mut checks, &mut errors, &mut warnings, "dependencies", "warning", e);
+            push_check(
+                &mut checks,
+                &mut errors,
+                &mut warnings,
+                "dependencies",
+                "warning",
+                e,
+            );
             None
         }
     };
@@ -612,7 +671,15 @@ pub fn validate_job(
     let loaded_agent: Option<String>;
     let loaded_max_retries: Option<u32>;
     let loaded_test_cmd: Option<String>;
-    let mut raw_tasks: Vec<(String, Vec<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<u32>)> = Vec::new();
+    let mut raw_tasks: Vec<(
+        String,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<u32>,
+    )> = Vec::new();
 
     if let Some(s) = spec {
         job_name = s
@@ -696,7 +763,12 @@ pub fn validate_job(
                         format!("Duplicate task '{tn}'."),
                     );
                 }
-                if let Some(ref dep) = t.depends_on.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                if let Some(ref dep) = t
+                    .depends_on
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                {
                     if !raw_tasks.iter().any(|r| r.0 == *dep) {
                         push_check(
                             &mut checks,
@@ -704,7 +776,9 @@ pub fn validate_job(
                             &mut warnings,
                             "depends_on",
                             "error",
-                            format!("Task '{tn}' depends_on '{dep}', which does not appear earlier."),
+                            format!(
+                                "Task '{tn}' depends_on '{dep}', which does not appear earlier."
+                            ),
                         );
                     }
                 }
@@ -783,18 +857,18 @@ pub fn validate_job(
         loaded_max_retries = s.max_retries;
         loaded_test_cmd = s.test_cmd.clone();
     } else if let Some(input) = job_input.map(str::trim).filter(|s| !s.is_empty()) {
-        match job::resolve_job_dir(input, Path::new(&cfg.jobs_dir)).and_then(|d| job::load_job(&d)) {
+        match job::resolve_job_dir(input, Path::new(&cfg.jobs_dir)).and_then(|d| job::load_job(&d))
+        {
             Ok(loaded) => {
                 job_name = loaded.name.clone();
                 project_dir = loaded.project_dir.clone();
                 dep_mode = loaded.dependency_mode.unwrap_or(cfg.dependency_mode);
-                let cfg_b = (!cfg.base_branch.trim().is_empty()).then_some(cfg.base_branch.as_str());
-                base_branch = effective_base_branch(
-                    cfg_b,
-                    loaded.base_branch.as_deref(),
-                    branch_override,
-                );
-                let cfg_h = (!cfg.handoff_dir.trim().is_empty()).then_some(cfg.handoff_dir.as_str());
+                let cfg_b =
+                    (!cfg.base_branch.trim().is_empty()).then_some(cfg.base_branch.as_str());
+                base_branch =
+                    effective_base_branch(cfg_b, loaded.base_branch.as_deref(), branch_override);
+                let cfg_h =
+                    (!cfg.handoff_dir.trim().is_empty()).then_some(cfg.handoff_dir.as_str());
                 handoff_dir = strip_win_prefix(&crate::config::effective_handoff_dir(
                     &loaded.job_dir,
                     cfg_h,
@@ -823,11 +897,22 @@ pub fn validate_job(
                     &mut warnings,
                     "manifest",
                     "ok",
-                    format!("Loaded {} with {} task(s).", loaded.job_dir.join("job.json").display(), loaded.tasks.len()),
+                    format!(
+                        "Loaded {} with {} task(s).",
+                        loaded.job_dir.join("job.json").display(),
+                        loaded.tasks.len()
+                    ),
                 );
             }
             Err(e) => {
-                push_check(&mut checks, &mut errors, &mut warnings, "manifest", "error", e);
+                push_check(
+                    &mut checks,
+                    &mut errors,
+                    &mut warnings,
+                    "manifest",
+                    "error",
+                    e,
+                );
                 loaded_agent = None;
                 loaded_max_retries = None;
                 loaded_test_cmd = None;
@@ -859,7 +944,14 @@ pub fn validate_job(
                 "ok",
                 format!("Clean repository on branch '{branch}'."),
             ),
-            Err(e) => push_check(&mut checks, &mut errors, &mut warnings, "git_repo", "error", e),
+            Err(e) => push_check(
+                &mut checks,
+                &mut errors,
+                &mut warnings,
+                "git_repo",
+                "error",
+                e,
+            ),
         }
         if !base_branch.is_empty() {
             if git::branch_exists(&git_path, &project_dir, &base_branch) {
@@ -878,7 +970,10 @@ pub fn validate_job(
                     &mut warnings,
                     "base_branch",
                     "error",
-                    format!("Base branch '{base_branch}' does not exist in {}.", project_dir.display()),
+                    format!(
+                        "Base branch '{base_branch}' does not exist in {}.",
+                        project_dir.display()
+                    ),
                 );
             }
         }
@@ -889,7 +984,12 @@ pub fn validate_job(
     let default_agent_name = agent_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| loaded_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| {
+            loaded_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     if let Some(da) = default_agent_name {
         if available.iter().any(|a| a.name.eq_ignore_ascii_case(da)) {
@@ -927,7 +1027,8 @@ pub fn validate_job(
             &mut warnings,
             "default_agent",
             "warning",
-            "No default agent set; non-interactive runs require --agent or per-task agents.".to_string(),
+            "No default agent set; non-interactive runs require --agent or per-task agents."
+                .to_string(),
         );
     }
 
@@ -1054,7 +1155,13 @@ pub struct JobState {
 }
 
 impl JobState {
-    pub fn new(job_name: &str, job_dir: &Path, run_number: u32, run_log_dir: &Path, tasks_total: usize) -> Self {
+    pub fn new(
+        job_name: &str,
+        job_dir: &Path,
+        run_number: u32,
+        run_log_dir: &Path,
+        tasks_total: usize,
+    ) -> Self {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let status_path = run_log_dir.join("status.json");
         Self {
@@ -1128,8 +1235,8 @@ fn state_from_summary(s: &history::RunSummary) -> JobState {
     } else {
         s.job_id.clone()
     };
-    let compact = (!s.compact_handoff_path.trim().is_empty())
-        .then(|| s.compact_handoff_path.clone());
+    let compact =
+        (!s.compact_handoff_path.trim().is_empty()).then(|| s.compact_handoff_path.clone());
     JobState {
         job_id,
         job_name: s.job_name.clone(),
@@ -1254,8 +1361,12 @@ pub fn read_compact_handoff(state: &JobState) -> Result<CompactHandoff, String> 
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(&state.log_dir).join("handoff.compact.json"));
-    let raw = fs::read_to_string(&candidate)
-        .map_err(|e| format!("Compact handoff not available at {}: {e}", candidate.display()))?;
+    let raw = fs::read_to_string(&candidate).map_err(|e| {
+        format!(
+            "Compact handoff not available at {}: {e}",
+            candidate.display()
+        )
+    })?;
     serde_json::from_str::<CompactHandoff>(&raw)
         .map_err(|e| format!("Invalid JSON in {}: {e}", candidate.display()))
 }
@@ -1288,7 +1399,11 @@ pub fn print_status_detail(s: &JobState) {
     println!(
         "State:     {}{}",
         s.state,
-        if s.stale { " (STALE: process no longer alive)" } else { "" }
+        if s.stale {
+            " (STALE: process no longer alive)"
+        } else {
+            ""
+        }
     );
     if let Some(pid) = s.pid {
         println!("PID:       {pid}");
@@ -1297,7 +1412,9 @@ pub fn print_status_detail(s: &JobState) {
         println!(
             "Result:    {} (exit {})",
             st,
-            s.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".to_string())
+            s.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".to_string())
         );
     }
     println!("Progress:  {}/{} task(s)", s.tasks_completed, s.tasks_total);
@@ -1367,7 +1484,9 @@ impl CallbackConfig {
         let on_complete_cmd = cli_on_complete
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| (!cfg.on_complete_cmd.trim().is_empty()).then_some(cfg.on_complete_cmd.trim()))
+            .or_else(|| {
+                (!cfg.on_complete_cmd.trim().is_empty()).then_some(cfg.on_complete_cmd.trim())
+            })
             .map(str::to_string);
         let sentinel_path = cli_sentinel
             .map(str::trim)
@@ -1490,7 +1609,13 @@ pub fn execute_callbacks(
 
     if let Some(ref cmd_str) = cb.on_complete_cmd {
         let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str])
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                cmd_str,
+            ])
             .env("AUTOBOTS_JOB_ID", job_id)
             .env("AUTOBOTS_JOB_NAME", job_name)
             .env("AUTOBOTS_RUN_NUMBER", run_number.to_string())
@@ -1515,7 +1640,10 @@ pub fn execute_callbacks(
                 ok: false,
                 detail: format!(
                     "exit {}",
-                    o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "terminated".to_string())
+                    o.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "terminated".to_string())
                 ),
             },
             Err(e) => CallbackResult {
@@ -1561,7 +1689,10 @@ $n.Dispose()
                 ok: false,
                 detail: format!(
                     "exit {}",
-                    o.status.code().map(|c| c.to_string()).unwrap_or_else(|| "terminated".to_string())
+                    o.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "terminated".to_string())
                 ),
             },
             Err(e) => CallbackResult {
@@ -1679,7 +1810,10 @@ pub fn cancel_job(
                 .map_err(|e| format!("Failed to invoke taskkill for PID {pid}: {e}"))?;
             if !out.status.success() && is_process_alive(pid) {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(format!("Failed to terminate job '{}' (PID {pid}): {err}", state.job_id));
+                return Err(format!(
+                    "Failed to terminate job '{}' (PID {pid}): {err}",
+                    state.job_id
+                ));
             }
         }
     }
@@ -1706,7 +1840,10 @@ pub fn read_job_logs(
     let state = resolve_job_state(logs_root, target, run_number)?;
     let log_dir = PathBuf::from(&state.log_dir);
     let stream_norm = stream.trim().to_ascii_lowercase();
-    let task_clean = task.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let task_clean = task
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut files = Vec::new();
 
     if let Some(ref tname) = task_clean {
@@ -1839,14 +1976,22 @@ pub fn read_job_diff(
     };
 
     let (project_dir_str, base_branch, job_branch) = if let Some(ref s) = summary {
-        (s.project_dir.clone(), s.base_branch.clone(), s.job_branch.clone())
+        (
+            s.project_dir.clone(),
+            s.base_branch.clone(),
+            s.job_branch.clone(),
+        )
     } else {
         let loaded = (!state.job_dir.trim().is_empty())
             .then(|| job::load_job(Path::new(&state.job_dir)).ok())
             .flatten();
         let proj = loaded
             .as_ref()
-            .map(|l| strip_win_prefix(&l.project_dir).to_string_lossy().to_string())
+            .map(|l| {
+                strip_win_prefix(&l.project_dir)
+                    .to_string_lossy()
+                    .to_string()
+            })
             .unwrap_or_default();
         let bb = loaded
             .as_ref()
@@ -1855,8 +2000,8 @@ pub fn read_job_diff(
         (proj, bb, String::new())
     };
 
-    let git_exe = deps::find_executable(&["git.exe", "git"], &[])
-        .unwrap_or_else(|| PathBuf::from("git"));
+    let git_exe =
+        deps::find_executable(&["git.exe", "git"], &[]).unwrap_or_else(|| PathBuf::from("git"));
     let project_dir = Path::new(&project_dir_str);
     let task_filter = task.map(str::trim).filter(|s| !s.is_empty());
 
@@ -1994,7 +2139,10 @@ pub fn read_job_diff(
 pub fn print_diff_report(report: &DiffReport) {
     println!("=== DIFF: {} ===", report.job_id);
     if !report.job_branch.is_empty() {
-        println!("Branch: {} (base: {})", report.job_branch, report.base_branch);
+        println!(
+            "Branch: {} (base: {})",
+            report.job_branch, report.base_branch
+        );
     }
     if let Some(ref js) = report.job_stat {
         println!("\n--- Job diff --stat ---\n{js}");
@@ -2066,8 +2214,8 @@ impl Drop for InheritGuard {
 }
 
 pub fn spawn_detached_worker(args: &[String], run_log_dir: &Path) -> Result<u32, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Failed to locate current executable: {e}"))?;
     fs::create_dir_all(run_log_dir)
         .map_err(|e| format!("Failed to create log dir {}: {e}", run_log_dir.display()))?;
     let stdout_file = File::create(run_log_dir.join("worker_stdout.log"))

@@ -23,9 +23,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -161,7 +160,11 @@ fn create_non_admin_restricted_token() -> Option<HandleGuard> {
             token,
             DISABLE_MAX_PRIVILEGE,
             if have_sid { 1 } else { 0 },
-            if have_sid { &mut deny_sids } else { std::ptr::null_mut() },
+            if have_sid {
+                &mut deny_sids
+            } else {
+                std::ptr::null_mut()
+            },
             0,
             std::ptr::null(),
             0,
@@ -207,7 +210,11 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
 }
 
 fn quote_windows_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"')) {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -472,8 +479,10 @@ fn spawn_restricted_and_capture(
     let err_log = stderr_path.map(Path::to_path_buf);
     let sec_out = extra_secrets.to_vec();
     let sec_err = extra_secrets.to_vec();
-    let out_handle = thread::spawn(move || stream_pipe(Some(out_read), out_log, on_stdout_line, sec_out));
-    let err_handle = thread::spawn(move || stream_pipe(Some(err_read), err_log, on_stderr_line, sec_err));
+    let out_handle =
+        thread::spawn(move || stream_pipe(Some(out_read), out_log, on_stdout_line, sec_out));
+    let err_handle =
+        thread::spawn(move || stream_pipe(Some(err_read), err_log, on_stderr_line, sec_err));
 
     let mut timed_out = false;
     loop {
@@ -565,7 +574,9 @@ fn spawn_and_capture(
 
     let start = Instant::now();
     let job = JobGuard::new();
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn process: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn process: {e}"))?;
     if let Some(ref j) = job {
         let _ = j.assign(&child);
     }
@@ -577,8 +588,10 @@ fn spawn_and_capture(
     let sec_out = extra_secrets.to_vec();
     let sec_err = extra_secrets.to_vec();
 
-    let out_handle = thread::spawn(move || stream_pipe(stdout_pipe, out_log, on_stdout_line, sec_out));
-    let err_handle = thread::spawn(move || stream_pipe(stderr_pipe, err_log, on_stderr_line, sec_err));
+    let out_handle =
+        thread::spawn(move || stream_pipe(stdout_pipe, out_log, on_stdout_line, sec_out));
+    let err_handle =
+        thread::spawn(move || stream_pipe(stderr_pipe, err_log, on_stderr_line, sec_err));
 
     let mut timed_out = false;
     let status = loop {
@@ -754,16 +767,30 @@ fn build_pi_spec(
         }
     }
 
-    args.extend(["--mode".to_string(), "json".to_string(), "--print".to_string(), "--".to_string()]);
+    args.extend([
+        "--mode".to_string(),
+        "json".to_string(),
+        "--print".to_string(),
+        "--".to_string(),
+    ]);
     if let Some(fb) = feedback_path {
         if !continue_session {
-            args.push(format!("@{}", strip_win_prefix(instructions_path).display()));
+            args.push(format!(
+                "@{}",
+                strip_win_prefix(instructions_path).display()
+            ));
         }
         args.push(format!("@{}", strip_win_prefix(fb).display()));
         args.push("Address all issues in the feedback file strictly, stay inside the allowed write bounds, and end with STATUS: PASS, STATUS: FAIL, or STATUS: BLOCKED.".to_string());
     } else {
-        args.push(format!("@{}", strip_win_prefix(instructions_path).display()));
-        args.push("Follow the attached instructions strictly and stay inside the allowed write bounds.".to_string());
+        args.push(format!(
+            "@{}",
+            strip_win_prefix(instructions_path).display()
+        ));
+        args.push(
+            "Follow the attached instructions strictly and stay inside the allowed write bounds."
+                .to_string(),
+        );
     }
 
     SpawnSpec {
@@ -959,24 +986,75 @@ mod tests {
         let fb = Path::new(r"C:\logs\feedback.txt");
 
         let first = build_pi_spec(
-            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, None, false, None,
+            &inv,
+            wt,
+            sess,
+            "local",
+            "m1",
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            instr,
+            None,
+            false,
+            None,
         );
         assert!(!first.args.iter().any(|a| a == "--continue"));
-        assert!(first.args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
+        assert!(first
+            .args
+            .iter()
+            .any(|a| a == r"@C:\job\t1\instructions.txt"));
 
         let cont = build_pi_spec(
-            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, Some(fb), true, None,
+            &inv,
+            wt,
+            sess,
+            "local",
+            "m1",
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            instr,
+            Some(fb),
+            true,
+            None,
         );
         assert!(cont.args.iter().any(|a| a == "--continue"));
-        assert!(!cont.args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
+        assert!(!cont
+            .args
+            .iter()
+            .any(|a| a == r"@C:\job\t1\instructions.txt"));
         assert!(cont.args.iter().any(|a| a == r"@C:\logs\feedback.txt"));
 
         let fresh_retry = build_pi_spec(
-            &inv, wt, sess, "local", "m1", None, &[], &[], &[], &[], instr, Some(fb), false, None,
+            &inv,
+            wt,
+            sess,
+            "local",
+            "m1",
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            instr,
+            Some(fb),
+            false,
+            None,
         );
         assert!(!fresh_retry.args.iter().any(|a| a == "--continue"));
-        assert!(fresh_retry.args.iter().any(|a| a == r"@C:\job\t1\instructions.txt"));
-        assert!(fresh_retry.args.iter().any(|a| a == r"@C:\logs\feedback.txt"));
+        assert!(fresh_retry
+            .args
+            .iter()
+            .any(|a| a == r"@C:\job\t1\instructions.txt"));
+        assert!(fresh_retry
+            .args
+            .iter()
+            .any(|a| a == r"@C:\logs\feedback.txt"));
     }
 
     #[test]
@@ -1039,7 +1117,10 @@ mod tests {
     #[test]
     fn quote_windows_arg_handles_spaces_and_quotes() {
         assert_eq!(quote_windows_arg("simple"), "simple");
-        assert_eq!(quote_windows_arg(r"C:\my dir\a.exe"), r#""C:\my dir\a.exe""#);
+        assert_eq!(
+            quote_windows_arg(r"C:\my dir\a.exe"),
+            r#""C:\my dir\a.exe""#
+        );
         assert_eq!(quote_windows_arg(r#"a "b" c"#), r#""a \"b\" c""#);
     }
 

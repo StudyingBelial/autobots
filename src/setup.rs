@@ -1,8 +1,8 @@
 use crate::agents;
 use crate::config::{
-    add_extra_agents_dir, default_agent_profiles, default_base_dir, derive_health_url,
-    load_config, normalize_base_url, resolve_config_path, save_config, sync_pi_models_json,
-    Config, DependencyMode,
+    add_extra_agents_dir, default_agent_profiles, default_base_dir, derive_health_url, load_config,
+    normalize_base_url, resolve_config_path, save_config, sync_pi_models_json, Config,
+    DependencyMode,
 };
 use crate::deps;
 use std::env;
@@ -166,8 +166,14 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .as_ref()
             .map(|c| c.model_unload_cmd.clone())
             .unwrap_or_default(),
-        model_start_timeout: existing.as_ref().map(|c| c.model_start_timeout).unwrap_or(180),
-        task_timeout_secs: existing.as_ref().map(|c| c.task_timeout_secs).unwrap_or(600),
+        model_start_timeout: existing
+            .as_ref()
+            .map(|c| c.model_start_timeout)
+            .unwrap_or(180),
+        task_timeout_secs: existing
+            .as_ref()
+            .map(|c| c.task_timeout_secs)
+            .unwrap_or(600),
         max_retries: existing.as_ref().map(|c| c.max_retries).unwrap_or(0),
         retry_stop_on: existing
             .as_ref()
@@ -247,8 +253,7 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
         Path::new(&jobs_dir),
         Path::new(&logs_dir),
     ] {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     }
 
     save_config(&cfg_path, &cfg)?;

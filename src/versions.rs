@@ -67,8 +67,7 @@ pub fn save_manifest(base_dir: &Path, manifest: &VersionManifest) -> Result<(), 
     fs::write(&tmp, format!("{content}\n"))
         .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
     let _ = fs::remove_file(&path);
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -155,16 +154,10 @@ pub fn validate_edit(cfg: &Config, raw_key: &str, content: &str) -> Result<Strin
     {
         return Ok(key);
     }
-    if parts.len() == 2
-        && parts[0].eq_ignore_ascii_case("conventions")
-        && lower.ends_with(".md")
-    {
+    if parts.len() == 2 && parts[0].eq_ignore_ascii_case("conventions") && lower.ends_with(".md") {
         return Ok(key);
     }
-    if parts.len() == 2
-        && parts[0].eq_ignore_ascii_case("guidance")
-        && lower.ends_with(".md")
-    {
+    if parts.len() == 2 && parts[0].eq_ignore_ascii_case("guidance") && lower.ends_with(".md") {
         return Ok(key);
     }
     if lower == "settings/model.txt" {
@@ -188,9 +181,10 @@ pub fn validate_edit(cfg: &Config, raw_key: &str, content: &str) -> Result<Strin
         return Ok(key);
     }
     if lower == "settings/context_budget.txt" {
-        let budget: usize = content.trim().parse().map_err(|_| {
-            "settings/context_budget.txt must be a positive integer.".to_string()
-        })?;
+        let budget: usize = content
+            .trim()
+            .parse()
+            .map_err(|_| "settings/context_budget.txt must be a positive integer.".to_string())?;
         if budget < cfg.improve.context_budget_min || budget > cfg.improve.context_budget_max {
             return Err(format!(
                 "Boundary violation: context_budget {budget} outside allowed range [{}..={}].",
@@ -471,7 +465,10 @@ mod tests {
         assert_eq!(v1.id, 1);
 
         let mut edits = BTreeMap::new();
-        edits.insert("agents/cinis/AGENTS.md".to_string(), "v2 prompt".to_string());
+        edits.insert(
+            "agents/cinis/AGENTS.md".to_string(),
+            "v2 prompt".to_string(),
+        );
         let cand = save_candidate(&base, &cfg, &edits, "fix weak prompt").unwrap();
         assert!(cand.candidate);
         // Active file must remain untouched until promoted.

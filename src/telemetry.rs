@@ -48,7 +48,9 @@ impl Telemetry {
     pub fn merge_from(&mut self, other: &Telemetry) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
@@ -114,10 +116,7 @@ pub fn compute_prompt_version(agent_dir: &Path, skill_paths: &[PathBuf]) -> Stri
 
     for sp in sorted_skills {
         if let Ok(bytes) = fs::read(sp) {
-            let label = sp
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("skill");
+            let label = sp.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
             fnv1a_update(&mut hash, b"SKILL:");
             fnv1a_update(&mut hash, label.as_bytes());
             fnv1a_update(&mut hash, b"\0");
@@ -330,7 +329,10 @@ pub fn parse_events_telemetry_str(raw: &str, duration_ms: u64) -> Telemetry {
     }
 
     if !message_end_usage_seen {
-        if turn_end_usage.total_tokens > 0 || turn_end_usage.input_tokens > 0 || turn_end_usage.output_tokens > 0 {
+        if turn_end_usage.total_tokens > 0
+            || turn_end_usage.input_tokens > 0
+            || turn_end_usage.output_tokens > 0
+        {
             t.merge_from(&Telemetry {
                 duration_ms: 0,
                 duration_secs: 0,
@@ -401,7 +403,15 @@ fn summarize_tool_args(val: &Value) -> String {
     let Some(obj) = args.and_then(Value::as_object) else {
         return String::new();
     };
-    for key in ["path", "file_path", "filePath", "target", "command", "pattern", "query"] {
+    for key in [
+        "path",
+        "file_path",
+        "filePath",
+        "target",
+        "command",
+        "pattern",
+        "query",
+    ] {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -650,7 +660,11 @@ pub fn normalize_failure_cause(raw: &str) -> String {
     if lower.is_empty() {
         return "unknown_failure".to_string();
     }
-    if lower.contains("unsecure") || lower.contains("protected path") || lower.contains("out of bounds") || lower.contains("out-of-bounds") {
+    if lower.contains("unsecure")
+        || lower.contains("protected path")
+        || lower.contains("out of bounds")
+        || lower.contains("out-of-bounds")
+    {
         return "security_violation".to_string();
     }
     if lower.contains("timed out") || lower.contains("timeout") {
@@ -674,7 +688,11 @@ pub fn normalize_failure_cause(raw: &str) -> String {
     if lower.contains("new depend") {
         return "disallowed_new_dependency".to_string();
     }
-    if lower.contains("test failed") || lower.contains("exit 1") || lower.contains("assertion") || lower.contains("test_failed") {
+    if lower.contains("test failed")
+        || lower.contains("exit 1")
+        || lower.contains("assertion")
+        || lower.contains("test_failed")
+    {
         return "acceptance_test_failed".to_string();
     }
     if lower.contains("blocked") {
@@ -695,9 +713,16 @@ pub fn normalize_failure_cause(raw: &str) -> String {
     }
 }
 
-pub fn write_job_telemetry(run_log_dir: &Path, record: &JobTelemetryRecord) -> Result<PathBuf, String> {
-    fs::create_dir_all(run_log_dir)
-        .map_err(|e| format!("Failed to create telemetry dir {}: {e}", run_log_dir.display()))?;
+pub fn write_job_telemetry(
+    run_log_dir: &Path,
+    record: &JobTelemetryRecord,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(run_log_dir).map_err(|e| {
+        format!(
+            "Failed to create telemetry dir {}: {e}",
+            run_log_dir.display()
+        )
+    })?;
     let path = run_log_dir.join("telemetry.json");
     let content = serde_json::to_string_pretty(record)
         .map_err(|e| format!("Failed to serialize JobTelemetryRecord: {e}"))?;
@@ -707,8 +732,8 @@ pub fn write_job_telemetry(run_log_dir: &Path, record: &JobTelemetryRecord) -> R
 }
 
 pub fn load_job_telemetry(path: &Path) -> Result<JobTelemetryRecord, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JobTelemetryRecord in {}: {e}", path.display()))
 }
@@ -743,7 +768,11 @@ pub fn collect_job_telemetry(logs_root: &Path) -> Vec<JobTelemetryRecord> {
     if logs_root.is_dir() {
         walk_for_telemetry(logs_root, 0, &mut out);
     }
-    out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.job_id.cmp(&a.job_id)));
+    out.sort_by(|a, b| {
+        b.timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| b.job_id.cmp(&a.job_id))
+    });
     out
 }
 
@@ -854,10 +883,7 @@ pub fn frontier_metrics_path(base_dir: &Path) -> PathBuf {
     base_dir.join("frontier_metrics.jsonl")
 }
 
-pub fn record_frontier_metric(
-    base_dir: &Path,
-    event: &FrontierMetricEvent,
-) -> Result<(), String> {
+pub fn record_frontier_metric(base_dir: &Path, event: &FrontierMetricEvent) -> Result<(), String> {
     fs::create_dir_all(base_dir)
         .map_err(|e| format!("Failed to create base dir {}: {e}", base_dir.display()))?;
     let path = frontier_metrics_path(base_dir);

@@ -9,7 +9,9 @@ use crate::deps;
 use crate::folder;
 use crate::gate;
 use crate::git;
-use crate::handoff::{self, fmt_exit_pub, DelegationOutcome, HandoffReport, ReceiptInput, StageRecord, TaskRecord};
+use crate::handoff::{
+    self, fmt_exit_pub, DelegationOutcome, HandoffReport, ReceiptInput, StageRecord, TaskRecord,
+};
 use crate::history::{self, AttemptSummary, RunSummary, TaskSummary};
 use crate::job;
 use crate::orchestrate::{self, CallbackConfig, JobState};
@@ -90,7 +92,10 @@ fn classify_failure_kinds(
 
     if run_result.timed_out {
         kinds.push("timeout");
-        reasons.push(format!("task process timed out after {}s", run_result.duration_secs));
+        reasons.push(format!(
+            "task process timed out after {}s",
+            run_result.duration_secs
+        ));
     } else if !run_result.success() {
         kinds.push("process_failed");
         let code = run_result
@@ -141,7 +146,10 @@ fn classify_failure_kinds(
         if details.is_empty() {
             reasons.push("security audit flagged UNSECURE changes".to_string());
         } else {
-            reasons.push(format!("security audit flagged UNSECURE ({})", details.join("; ")));
+            reasons.push(format!(
+                "security audit flagged UNSECURE ({})",
+                details.join("; ")
+            ));
         }
     }
 
@@ -235,10 +243,7 @@ fn decide_delegated_retry_action(
     ))
 }
 
-fn extract_first_failing_error(
-    test_result: Option<&RunResult>,
-    reasons: &[String],
-) -> String {
+fn extract_first_failing_error(test_result: Option<&RunResult>, reasons: &[String]) -> String {
     if let Some(tr) = test_result {
         if !tr.success() {
             for stream in [&tr.stderr, &tr.stdout] {
@@ -268,11 +273,7 @@ fn extract_first_failing_error(
         .unwrap_or_else(|| "acceptance check failed".to_string())
 }
 
-fn build_delegated_retry_feedback(
-    card: &TaskCard,
-    diff_patch: &str,
-    first_error: &str,
-) -> String {
+fn build_delegated_retry_feedback(card: &TaskCard, diff_patch: &str, first_error: &str) -> String {
     let card_json = serde_json::to_string_pretty(card).unwrap_or_else(|_| "{}".to_string());
     let diff_body = tail_lines_capped(diff_patch, 200);
     let mut fb = String::new();
@@ -292,8 +293,12 @@ fn build_delegated_retry_feedback(
     fb.push_str("## First Failing Error\n```text\n");
     fb.push_str(first_error);
     fb.push_str("\n```\n\n");
-    fb.push_str("Fix the root cause strictly inside `write_bounds` without modifying protected files. ");
-    fb.push_str("End your final message with `STATUS: PASS`, `STATUS: FAIL`, or `STATUS: BLOCKED`.\n");
+    fb.push_str(
+        "Fix the root cause strictly inside `write_bounds` without modifying protected files. ",
+    );
+    fb.push_str(
+        "End your final message with `STATUS: PASS`, `STATUS: FAIL`, or `STATUS: BLOCKED`.\n",
+    );
     fb
 }
 
@@ -316,7 +321,10 @@ fn tail_lines_capped(text: &str, max_lines: usize) -> String {
         trimmed.to_string()
     } else {
         let omitted = lines.len() - max_lines;
-        format!("... ({omitted} earlier line(s) omitted)\n{}", lines[lines.len() - max_lines..].join("\n"))
+        format!(
+            "... ({omitted} earlier line(s) omitted)\n{}",
+            lines[lines.len() - max_lines..].join("\n")
+        )
     }
 }
 
@@ -416,7 +424,11 @@ fn build_retry_feedback(
     fb
 }
 
-fn build_resume_feedback(prev_run: u32, prev_task: &TaskSummary, prev_log_dir: Option<&Path>) -> String {
+fn build_resume_feedback(
+    prev_run: u32,
+    prev_task: &TaskSummary,
+    prev_log_dir: Option<&Path>,
+) -> String {
     let mut fb = String::new();
     fb.push_str(&format!(
         "# Resumed Task Context (Previous Run: run-{prev_run})\n\n"
@@ -552,7 +564,13 @@ fn resolve_task_agents(
     let default_override = cli_agent
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| loaded.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| {
+            loaded
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let default_agent = if let Some(name) = default_override {
         resolve_agent_by_name(&all_agents, Path::new(&cfg.agents_dir), name)?
@@ -650,7 +668,10 @@ fn select_previous_run(
     if let Some(idx) = run_number {
         let i = idx as usize;
         if i == 0 || i > runs.len() {
-            return Err(format!("History index {idx} out of range (1..={}).", runs.len()));
+            return Err(format!(
+                "History index {idx} out of range (1..={}).",
+                runs.len()
+            ));
         }
         let chosen = runs[i - 1].clone();
         let log_dir = (!chosen.log_dir.trim().is_empty()).then(|| PathBuf::from(&chosen.log_dir));
@@ -777,9 +798,7 @@ fn select_agent(
     }
 
     if non_interactive {
-        return Err(
-            "Missing required --agent flag in non-interactive mode.".to_string(),
-        );
+        return Err("Missing required --agent flag in non-interactive mode.".to_string());
     }
 
     println!("\n=== SELECT AGENT ===");
@@ -801,7 +820,16 @@ fn select_agent(
 fn probe_endpoint(url: &str) -> (bool, Option<String>, u128) {
     let start = Instant::now();
     let out = Command::new("curl.exe")
-        .args(["-sS", "-o", "NUL", "-w", "%{http_code}", "--max-time", "3", url])
+        .args([
+            "-sS",
+            "-o",
+            "NUL",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "3",
+            url,
+        ])
         .output();
     let elapsed = start.elapsed().as_millis();
     match out {
@@ -908,7 +936,13 @@ fn run_model_unload(cfg: &Config, model_status: &str, quiet: bool) {
     }
     log_line!(quiet, "Running model_unload_cmd...");
     let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str])
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            cmd_str,
+        ])
         .status();
     match status {
         Ok(s) if s.success() => log_line!(quiet, "Model unload command completed."),
@@ -923,7 +957,10 @@ fn schedule_shutdown(delay_secs: u64, quiet: bool) {
         .status();
     match status {
         Ok(s) if s.success() => {
-            log_line!(quiet, "System shutdown scheduled in {delay_secs}s. Cancel with: shutdown /a");
+            log_line!(
+                quiet,
+                "System shutdown scheduled in {delay_secs}s. Cancel with: shutdown /a"
+            );
         }
         _ => {
             eprintln!("WARNING: Failed to schedule system shutdown.");
@@ -940,7 +977,11 @@ fn ensure_model_ready(cfg: &Config, skip: bool, quiet: bool) -> Result<String, S
         return Ok("health_check_skipped".to_string());
     }
     if probe_health(health_url) {
-        log_line!(quiet, "Model server already running at {}", cfg.model_base_url);
+        log_line!(
+            quiet,
+            "Model server already running at {}",
+            cfg.model_base_url
+        );
         return Ok("already_running".to_string());
     }
     let loader = cfg.model_load_bat.trim();
@@ -1041,7 +1082,9 @@ pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
         .job_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing required job name, path, or --spec for detached run.".to_string())?;
+        .ok_or_else(|| {
+            "Missing required job name, path, or --spec for detached run.".to_string()
+        })?;
     let job_dir = job::resolve_job_dir(job_input, Path::new(&cfg.jobs_dir))?;
     let loaded = job::load_job(&job_dir)?;
 
@@ -1064,7 +1107,13 @@ pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
         .agent_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| loaded.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            loaded
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .is_some();
     if !has_default_agent && !loaded.tasks.iter().all(|t| t.agent.is_some()) {
         return Err(
@@ -1074,7 +1123,13 @@ pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
     }
 
     let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
-    let mut state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    let mut state = JobState::new(
+        &loaded.name,
+        &loaded.job_dir,
+        run_number,
+        &run_log_dir,
+        loaded.tasks.len(),
+    );
     state.pid = None;
     orchestrate::write_job_state(&run_log_dir, &state)?;
 
@@ -1085,10 +1140,18 @@ pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
     }
     args.push("run".to_string());
     args.push("--job".to_string());
-    args.push(git::strip_win_prefix(&loaded.job_dir).to_string_lossy().to_string());
+    args.push(
+        git::strip_win_prefix(&loaded.job_dir)
+            .to_string_lossy()
+            .to_string(),
+    );
     args.push("--non-interactive".to_string());
     args.push("--worker-run-dir".to_string());
-    args.push(git::strip_win_prefix(&run_log_dir).to_string_lossy().to_string());
+    args.push(
+        git::strip_win_prefix(&run_log_dir)
+            .to_string_lossy()
+            .to_string(),
+    );
     args.push("--worker-run-number".to_string());
     args.push(run_number.to_string());
 
@@ -1110,7 +1173,11 @@ pub fn detach_run(opts: &RunOptions<'_>) -> Result<JobState, String> {
     }
     if let Some(v) = opts.stop_on_override {
         args.push("--stop-on".to_string());
-        args.push(if v.is_empty() { "none".to_string() } else { v.join(",") });
+        args.push(if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(",")
+        });
     }
     if opts.no_continue_session {
         args.push("--no-continue-session".to_string());
@@ -1170,16 +1237,23 @@ pub fn detach_resume(opts: &ResumeOptions<'_>) -> Result<JobState, String> {
         true,
     )?;
 
-    let job_input = if !prev_summary.job_dir.trim().is_empty() && Path::new(&prev_summary.job_dir).is_dir() {
-        prev_summary.job_dir.clone()
-    } else {
-        prev_summary.job_name.clone()
-    };
+    let job_input =
+        if !prev_summary.job_dir.trim().is_empty() && Path::new(&prev_summary.job_dir).is_dir() {
+            prev_summary.job_dir.clone()
+        } else {
+            prev_summary.job_name.clone()
+        };
     let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
     let loaded = job::load_job(&job_dir)?;
 
     let (run_number, run_log_dir) = allocate_run_dir(Path::new(&cfg.logs_dir), &loaded.name)?;
-    let mut state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    let mut state = JobState::new(
+        &loaded.name,
+        &loaded.job_dir,
+        run_number,
+        &run_log_dir,
+        loaded.tasks.len(),
+    );
     state.pid = None;
     orchestrate::write_job_state(&run_log_dir, &state)?;
 
@@ -1199,7 +1273,11 @@ pub fn detach_resume(opts: &ResumeOptions<'_>) -> Result<JobState, String> {
     }
     args.push("--non-interactive".to_string());
     args.push("--worker-run-dir".to_string());
-    args.push(git::strip_win_prefix(&run_log_dir).to_string_lossy().to_string());
+    args.push(
+        git::strip_win_prefix(&run_log_dir)
+            .to_string_lossy()
+            .to_string(),
+    );
     args.push("--worker-run-number".to_string());
     args.push(run_number.to_string());
 
@@ -1213,7 +1291,11 @@ pub fn detach_resume(opts: &ResumeOptions<'_>) -> Result<JobState, String> {
     }
     if let Some(v) = opts.stop_on_override {
         args.push("--stop-on".to_string());
-        args.push(if v.is_empty() { "none".to_string() } else { v.join(",") });
+        args.push(if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(",")
+        });
     }
     if opts.no_continue_session {
         args.push("--no-continue-session".to_string());
@@ -1342,13 +1424,8 @@ pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
     let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
     let loaded = job::load_job(&job_dir)?;
 
-    let (default_agent, task_agents) = resolve_task_agents(
-        &cfg,
-        &loaded,
-        opts.agent_override,
-        non_interactive,
-        quiet,
-    )?;
+    let (default_agent, task_agents) =
+        resolve_task_agents(&cfg, &loaded, opts.agent_override, non_interactive, quiet)?;
 
     let _current_branch = git::verify_clean_repo(&tc.git, &loaded.project_dir)?;
 
@@ -1369,8 +1446,12 @@ pub fn run_job(opts: &RunOptions<'_>) -> Result<RunSummary, String> {
     );
 
     let cfg_handoff = (!cfg.handoff_dir.trim().is_empty()).then_some(cfg.handoff_dir.as_str());
-    let default_handoff =
-        effective_handoff_dir(&loaded.job_dir, cfg_handoff, loaded.handoff_dir.as_deref(), None);
+    let default_handoff = effective_handoff_dir(
+        &loaded.job_dir,
+        cfg_handoff,
+        loaded.handoff_dir.as_deref(),
+        None,
+    );
     let handoff_input = match (opts.handoff_override, loaded.handoff_dir.as_deref()) {
         (Some(h), _) if !h.trim().is_empty() => Some(h.to_string()),
         (_, Some(h)) if !h.trim().is_empty() => Some(h.to_string()),
@@ -1474,11 +1555,12 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
         ));
     }
 
-    let job_input = if !prev_summary.job_dir.trim().is_empty() && Path::new(&prev_summary.job_dir).is_dir() {
-        prev_summary.job_dir.clone()
-    } else {
-        prev_summary.job_name.clone()
-    };
+    let job_input =
+        if !prev_summary.job_dir.trim().is_empty() && Path::new(&prev_summary.job_dir).is_dir() {
+            prev_summary.job_dir.clone()
+        } else {
+            prev_summary.job_name.clone()
+        };
     let job_dir = job::resolve_job_dir(&job_input, Path::new(&cfg.jobs_dir))?;
     let loaded = job::load_job(&job_dir)?;
 
@@ -1501,20 +1583,17 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
     let agent_fallback = opts
         .agent_override
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!prev_summary.agent_name.trim().is_empty()).then_some(prev_summary.agent_name.as_str()));
-    let (default_agent, task_agents) = resolve_task_agents(
-        &cfg,
-        &loaded,
-        agent_fallback,
-        non_interactive,
-        quiet,
-    )?;
+        .or_else(|| {
+            (!prev_summary.agent_name.trim().is_empty()).then_some(prev_summary.agent_name.as_str())
+        });
+    let (default_agent, task_agents) =
+        resolve_task_agents(&cfg, &loaded, agent_fallback, non_interactive, quiet)?;
 
     let _current_branch = git::verify_clean_repo(&tc.git, &loaded.project_dir)?;
 
     let cfg_branch = (!cfg.base_branch.trim().is_empty()).then_some(cfg.base_branch.as_str());
-    let prev_branch = (!prev_summary.base_branch.trim().is_empty())
-        .then_some(prev_summary.base_branch.as_str());
+    let prev_branch =
+        (!prev_summary.base_branch.trim().is_empty()).then_some(prev_summary.base_branch.as_str());
     let base_branch = effective_base_branch(
         cfg_branch,
         loaded.base_branch.as_deref().or(prev_branch),
@@ -1525,7 +1604,12 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
     let handoff_dir = if !prev_summary.handoff_dir.trim().is_empty() {
         PathBuf::from(&prev_summary.handoff_dir)
     } else {
-        effective_handoff_dir(&loaded.job_dir, cfg_handoff, loaded.handoff_dir.as_deref(), None)
+        effective_handoff_dir(
+            &loaded.job_dir,
+            cfg_handoff,
+            loaded.handoff_dir.as_deref(),
+            None,
+        )
     };
 
     let shutdown_after = match opts.shutdown_override {
@@ -1557,7 +1641,11 @@ pub fn resume_job(opts: &ResumeOptions<'_>) -> Result<RunSummary, String> {
     let job_branch = if !prev_summary.job_branch.trim().is_empty()
         && git::branch_exists(&tc.git, &loaded.project_dir, prev_summary.job_branch.trim())
     {
-        log_line!(quiet, "Reusing job branch: {}", prev_summary.job_branch.trim());
+        log_line!(
+            quiet,
+            "Reusing job branch: {}",
+            prev_summary.job_branch.trim()
+        );
         prev_summary.job_branch.trim().to_string()
     } else {
         git::create_job_branch(
@@ -1650,7 +1738,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     if !ctx.effective_root_sandbox.is_empty() {
         log_line!(quiet, "Root sandbox: {}", ctx.effective_root_sandbox);
     }
-    log_line!(quiet, "Handoff dir:  {}", git::strip_win_prefix(&ctx.handoff_dir).display());
+    log_line!(
+        quiet,
+        "Handoff dir:  {}",
+        git::strip_win_prefix(&ctx.handoff_dir).display()
+    );
     log_line!(quiet, "Dep mode:     {:?}", dep_mode);
     log_line!(
         quiet,
@@ -1659,7 +1751,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             .tasks
             .iter()
             .map(|t| {
-                let a = ctx.task_agents.get(&t.name).map(|x| x.name.as_str()).unwrap_or(&ctx.default_agent.name);
+                let a = ctx
+                    .task_agents
+                    .get(&t.name)
+                    .map(|x| x.name.as_str())
+                    .unwrap_or(&ctx.default_agent.name);
                 format!("{} ({a})", t.name)
             })
             .collect::<Vec<_>>()
@@ -1674,7 +1770,13 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
     let default_prompt_version =
         telemetry::compute_prompt_version(&ctx.default_agent.dir, &ctx.default_agent.skill_paths);
 
-    let mut job_state = JobState::new(&loaded.name, &loaded.job_dir, run_number, &run_log_dir, loaded.tasks.len());
+    let mut job_state = JobState::new(
+        &loaded.name,
+        &loaded.job_dir,
+        run_number,
+        &run_log_dir,
+        loaded.tasks.len(),
+    );
     job_state.state = "running".to_string();
     job_state.pid = Some(std::process::id());
     let _ = orchestrate::write_job_state(&run_log_dir, &job_state);
@@ -1940,7 +2042,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             )?;
             log_line!(quiet, "Base ref: {base_ref}");
             log_line!(quiet, "Branch:   {task_branch}");
-            log_line!(quiet, "Worktree: {}", git::strip_win_prefix(&wt_dir).display());
+            log_line!(
+                quiet,
+                "Worktree: {}",
+                git::strip_win_prefix(&wt_dir).display()
+            );
 
             // Pre-worker delegation checks (Steps 1.2, 2.1, 2.2).
             let mut pre_refusal_reasons: Vec<String> = Vec::new();
@@ -2017,7 +2123,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             if pre_refusal_reasons.is_empty() {
                 if let Some(card) = task_card_opt {
                     if gate::requires_pre_worker_failure(&card.task_type, &card.accept) {
-                        log_line!(quiet, "Running pre-worker acceptance check for '{}'...", task.name);
+                        log_line!(
+                            quiet,
+                            "Running pre-worker acceptance check for '{}'...",
+                            task.name
+                        );
                         let pre_stdout = task_log_dir.join("pre_accept_stdout.log");
                         let pre_stderr = task_log_dir.join("pre_accept_stderr.log");
                         let pre_res = sandbox::run_powershell_cmd(
@@ -2057,7 +2167,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     failing_assertion: pre_refusal_reasons.first().cloned(),
                     files_touched: Vec::new(),
                     next_step: handoff::NextStep::Rescope,
-                    logs_path: Some(git::strip_win_prefix(&task_log_dir).to_string_lossy().to_string()),
+                    logs_path: Some(
+                        git::strip_win_prefix(&task_log_dir)
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
                     partial_diff_path: None,
                 };
                 let receipt = handoff::format_receipt_with_limit(
@@ -2097,7 +2211,11 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         },
                     );
                 }
-                log_line!(quiet, "Delegated task '{}' returned before worker:\n{receipt}", task.name);
+                log_line!(
+                    quiet,
+                    "Delegated task '{}' returned before worker:\n{receipt}",
+                    task.name
+                );
                 let note = pre_refusal_reasons.join("; ");
                 task_outcomes.insert(task.name.clone(), (task_branch.clone(), false));
                 task_records.push(TaskRecord {
@@ -2151,9 +2269,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         &extra_secrets,
                     );
                     let fb_path = task_log_dir.join("resume_feedback.txt");
-                    fs::write(&fb_path, fb_text).map_err(|e| {
-                        format!("Failed to write {}: {e}", fb_path.display())
-                    })?;
+                    fs::write(&fb_path, fb_text)
+                        .map_err(|e| format!("Failed to write {}: {e}", fb_path.display()))?;
                     Some((fb_path, false))
                 } else {
                     None
@@ -2286,7 +2403,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 };
                 let diff_stat = git::diff_stat(&tc.git, &wt_dir);
 
-                let mut analysis = classify_failure_kinds(&run_result, test_result.as_ref(), &task_audit);
+                let mut analysis =
+                    classify_failure_kinds(&run_result, test_result.as_ref(), &task_audit);
                 let mut protected_violated = false;
                 let mut accept_outcome: Option<gate::AcceptanceOutcome> = None;
                 let mut arch_report: Option<gate::ArchReport> = None;
@@ -2300,7 +2418,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             &effective_test_files,
                             opt.as_ref(),
                         ),
-                        Err(e) => Err(format!("failed to load .autobots/access.json from base commit: {e}")),
+                        Err(e) => Err(format!(
+                            "failed to load .autobots/access.json from base commit: {e}"
+                        )),
                     };
                     match protected_res {
                         Ok(violations) if !violations.is_empty() => {
@@ -2313,7 +2433,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                                 .map(|v| format!("{} ({} {})", v.path, v.change, v.category))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            analysis.reasons.push(format!("protected path violated: {list}"));
+                            analysis
+                                .reasons
+                                .push(format!("protected path violated: {list}"));
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -2321,7 +2443,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                             if !analysis.kinds.contains(&"unsecure") {
                                 analysis.kinds.push("unsecure");
                             }
-                            analysis.reasons.push(format!("protected path check failed: {e}"));
+                            analysis
+                                .reasons
+                                .push(format!("protected path check failed: {e}"));
                         }
                     }
 
@@ -2361,7 +2485,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                                 if !analysis.kinds.contains(&"arch_violation") {
                                     analysis.kinds.push("arch_violation");
                                 }
-                                analysis.reasons.push(format!("architecture check failed: {e}"));
+                                analysis
+                                    .reasons
+                                    .push(format!("architecture check failed: {e}"));
                             }
                         }
                     }
@@ -2390,7 +2516,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 });
 
                 if max_attempts > 1 {
-                    let archive_dir = task_log_dir.join("attempts").join(format!("attempt-{attempt}"));
+                    let archive_dir = task_log_dir
+                        .join("attempts")
+                        .join(format!("attempt-{attempt}"));
                     archive_file_if_exists(&events_path, &archive_dir.join("events.jsonl"));
                     archive_file_if_exists(&stderr_path, &archive_dir.join("stderr.log"));
                     archive_file_if_exists(&test_stdout_path, &archive_dir.join("test_stdout.log"));
@@ -2572,11 +2700,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 if attempt < max_attempts {
                     if let Some(reason) = never_retry_reason(&analysis.kinds) {
                         stopped_reason = Some(reason.to_string());
-                        log_line!(
-                            quiet,
-                            "Stopping retries for '{}': {reason}.",
-                            task.name
-                        );
+                        log_line!(quiet, "Stopping retries for '{}': {reason}.", task.name);
                         break;
                     }
                     if let Some(cond) = matching_stop_condition(&analysis.kinds, &stop_on) {
@@ -2608,13 +2732,15 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                     let next_attempt_dir = task_log_dir
                         .join("attempts")
                         .join(format!("attempt-{}", attempt + 1));
-                    fs::create_dir_all(&next_attempt_dir)
-                        .map_err(|e| format!("Failed to create {}: {e}", next_attempt_dir.display()))?;
+                    fs::create_dir_all(&next_attempt_dir).map_err(|e| {
+                        format!("Failed to create {}: {e}", next_attempt_dir.display())
+                    })?;
                     let fb_path = next_attempt_dir.join("feedback.txt");
                     fs::write(&fb_path, fb_text)
                         .map_err(|e| format!("Failed to write {}: {e}", fb_path.display()))?;
 
-                    let can_continue = ctx.continue_session && sandbox::has_session_files(&session_dir);
+                    let can_continue =
+                        ctx.continue_session && sandbox::has_session_files(&session_dir);
                     pending_feedback = Some((fb_path, can_continue));
                 }
             }
@@ -2653,10 +2779,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
             // Step 2.4: commit PASSED delegated results to the task branch so `apply` can merge them.
             if is_delegated && last_eligible && merge_note.is_none() {
-                let commit_msg = format!(
-                    "autobots: {}/{} (run-{run_number})",
-                    loaded.name, task.name
-                );
+                let commit_msg =
+                    format!("autobots: {}/{} (run-{run_number})", loaded.name, task.name);
                 match git::commit_worktree_changes(&tc.git, &wt_dir, &commit_msg) {
                     Ok(true) => {
                         merge_note = Some(format!(
@@ -2703,7 +2827,9 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         let redacted = crate::redact::redact_secrets(&pd, &extra_secrets);
                         if fs::write(&pd_file, redacted).is_ok() {
                             partial_diff_path = Some(
-                                git::strip_win_prefix(&pd_file).to_string_lossy().to_string(),
+                                git::strip_win_prefix(&pd_file)
+                                    .to_string_lossy()
+                                    .to_string(),
                             );
                         }
                     }
@@ -2776,7 +2902,8 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                         review_level: review_label,
                         reasons: &last_delegation_reasons,
                         unverified_checks: &unverified,
-                        branch: (outcome == DelegationOutcome::Passed).then_some(task_branch.as_str()),
+                        branch: (outcome == DelegationOutcome::Passed)
+                            .then_some(task_branch.as_str()),
                     },
                     failure_info.as_ref(),
                     cfg.max_receipt_chars,
@@ -2791,7 +2918,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             }
 
             let ready_for_dependents = last_eligible && !merge_failed;
-            task_outcomes.insert(task.name.clone(), (task_branch.clone(), ready_for_dependents));
+            task_outcomes.insert(
+                task.name.clone(),
+                (task_branch.clone(), ready_for_dependents),
+            );
 
             let task_duration_ms = task_start.elapsed().as_millis() as u64;
             task_telemetry.duration_ms = task_duration_ms;
@@ -2827,7 +2957,10 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
                 model: task_model.clone(),
                 settings: telemetry::fingerprint_str(
                     "settings",
-                    &format!("timeout={};retries={}", cfg.task_timeout_secs, cfg.max_retries),
+                    &format!(
+                        "timeout={};retries={}",
+                        cfg.task_timeout_secs, cfg.max_retries
+                    ),
                 ),
                 store_version: {
                     let m = crate::versions::load_manifest(&base_dir_for_meta);
@@ -3104,10 +3237,23 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
 
     log_line!(quiet, "\n=== JOB FINISHED ===");
     log_line!(quiet, "Job ID:       {}", summary.job_id);
-    log_line!(quiet, "Status:       {} (exit {})", summary.overall_status, summary.exit_code);
-    log_line!(quiet, "Handoff:      {}", git::strip_win_prefix(&handoff_path).display());
+    log_line!(
+        quiet,
+        "Status:       {} (exit {})",
+        summary.overall_status,
+        summary.exit_code
+    );
+    log_line!(
+        quiet,
+        "Handoff:      {}",
+        git::strip_win_prefix(&handoff_path).display()
+    );
     log_line!(quiet, "Compact:      {}", summary.compact_handoff_path);
-    log_line!(quiet, "Handoff copy: {}", git::strip_win_prefix(&handoff_copy).display());
+    log_line!(
+        quiet,
+        "Handoff copy: {}",
+        git::strip_win_prefix(&handoff_copy).display()
+    );
 
     run_model_unload(cfg, &ctx.model_status, quiet);
     if ctx.shutdown_after {
@@ -3209,9 +3355,18 @@ mod tests {
         let job_def = vec!["timeout".to_string()];
         let task_def = vec!["blocked".to_string()];
         let cli_def = vec!["test_failed".to_string()];
-        assert_eq!(resolve_stop_on(Some(&cli_def), Some(&task_def), Some(&job_def), &cfg_def), cli_def);
-        assert_eq!(resolve_stop_on(None, Some(&task_def), Some(&job_def), &cfg_def), task_def);
-        assert_eq!(resolve_stop_on(None, None, Some(&job_def), &cfg_def), job_def);
+        assert_eq!(
+            resolve_stop_on(Some(&cli_def), Some(&task_def), Some(&job_def), &cfg_def),
+            cli_def
+        );
+        assert_eq!(
+            resolve_stop_on(None, Some(&task_def), Some(&job_def), &cfg_def),
+            task_def
+        );
+        assert_eq!(
+            resolve_stop_on(None, None, Some(&job_def), &cfg_def),
+            job_def
+        );
         assert_eq!(resolve_stop_on(None, None, None, &cfg_def), cfg_def);
     }
 
@@ -3266,7 +3421,8 @@ mod tests {
             },
             allow: crate::task_card::AllowSpec::default(),
         };
-        let fb = build_delegated_retry_feedback(&card, "+let x = 1;", "error[E0308]: mismatched types");
+        let fb =
+            build_delegated_retry_feedback(&card, "+let x = 1;", "error[E0308]: mismatched types");
         assert!(fb.contains("Fresh Retry (Attempt 2 of 2)"));
         assert!(fb.contains("\"task_type\": \"pattern_edit\""));
         assert!(fb.contains("+let x = 1;"));
@@ -3292,7 +3448,8 @@ mod tests {
 
     #[test]
     fn delegated_retry_security_violation_returns_immediately() {
-        let sec_reasons = vec!["protected path violated: Cargo.toml (modified manifest)".to_string()];
+        let sec_reasons =
+            vec!["protected path violated: Cargo.toml (modified manifest)".to_string()];
         match decide_delegated_retry_action(1, 2, true, &sec_reasons) {
             DelegatedRetryDecision::ReturnNoRetry(lines) => {
                 assert_eq!(lines.len(), 2);

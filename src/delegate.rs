@@ -38,7 +38,10 @@ fn format_card_instructions(card: &TaskCard) -> String {
         ));
     }
     if !card.accept.cases.is_empty() {
-        lines.push(format!("Required test cases: {}", card.accept.cases.join(", ")));
+        lines.push(format!(
+            "Required test cases: {}",
+            card.accept.cases.join(", ")
+        ));
     }
     lines.push(format!(
         "Allow: new_files={}, new_dependency={}, public_api_change={}",
@@ -222,7 +225,8 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         return Ok(refused_json(cfg, req.card_value, reason));
     }
 
-    let ledger_entries = crate::trust::load_entries(&crate::trust::ledger_path(cfg)).unwrap_or_default();
+    let ledger_entries =
+        crate::trust::load_entries(&crate::trust::ledger_path(cfg)).unwrap_or_default();
     if let policy::Eligibility::Refused(reason) = policy::check_history_eligibility(
         &card.task_type,
         &ledger_entries,
@@ -256,7 +260,9 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         return Ok(refused_json(cfg, req.card_value, reason));
     }
 
-    if let Err(reason) = crate::gate::validate_accept_cmd(Path::new(project_trimmed), &card.accept.cmd) {
+    if let Err(reason) =
+        crate::gate::validate_accept_cmd(Path::new(project_trimmed), &card.accept.cmd)
+    {
         return Ok(refused_json(cfg, req.card_value, reason));
     }
 
@@ -512,8 +518,12 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
 
 fn read_run_summary(log_dir: &Path) -> Result<RunSummary, String> {
     let summary_path = log_dir.join("summary.json");
-    let raw = fs::read_to_string(&summary_path)
-        .map_err(|e| format!("Failed to read summary.json at {}: {e}", summary_path.display()))?;
+    let raw = fs::read_to_string(&summary_path).map_err(|e| {
+        format!(
+            "Failed to read summary.json at {}: {e}",
+            summary_path.display()
+        )
+    })?;
     serde_json::from_str::<RunSummary>(&raw)
         .map_err(|e| format!("Invalid summary.json at {}: {e}", summary_path.display()))
 }
@@ -606,11 +616,7 @@ fn delegation_result_ex(cfg: &Config, job_id: &str, record_metric: bool) -> Resu
                     "NEEDS_DECISION" => DelegationOutcome::NeedsDecision,
                     _ => DelegationOutcome::Returned,
                 };
-                let reasons: Vec<String> = t
-                    .stopped_reason
-                    .clone()
-                    .into_iter()
-                    .collect();
+                let reasons: Vec<String> = t.stopped_reason.clone().into_iter().collect();
                 handoff::format_receipt_with_limit(
                     &ReceiptInput {
                         outcome: outcome_enum,
@@ -621,7 +627,8 @@ fn delegation_result_ex(cfg: &Config, job_id: &str, record_metric: bool) -> Resu
                         review_level: "full",
                         reasons: &reasons,
                         unverified_checks: &[],
-                        branch: (outcome_enum == DelegationOutcome::Passed).then_some(t.branch.as_str()),
+                        branch: (outcome_enum == DelegationOutcome::Passed)
+                            .then_some(t.branch.as_str()),
                     },
                     fi.as_ref(),
                     cfg.max_receipt_chars,
@@ -632,7 +639,10 @@ fn delegation_result_ex(cfg: &Config, job_id: &str, record_metric: bool) -> Resu
                 if lim <= 3 {
                     receipt_str.chars().take(lim).collect()
                 } else {
-                    format!("{}...", receipt_str.chars().take(lim - 3).collect::<String>())
+                    format!(
+                        "{}...",
+                        receipt_str.chars().take(lim - 3).collect::<String>()
+                    )
                 }
             } else {
                 receipt_str
@@ -723,10 +733,11 @@ fn delegation_result_ex(cfg: &Config, job_id: &str, record_metric: bool) -> Resu
             }),
         ),
     };
-    let task_type = crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let task_type =
+        crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
     if record_metric {
         log_frontier_event(
             cfg,
@@ -870,10 +881,11 @@ pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
         "target_branch": out.target_branch,
         "reason": out.reason,
     });
-    let task_type = crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let task_type =
+        crate::trust::find_task_type_for_job(&crate::trust::ledger_path(cfg), &compact.job_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
     log_frontier_event(
         cfg,
         crate::telemetry::FrontierMetricKind::Apply,
@@ -881,7 +893,11 @@ pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
         &task_type,
         &summary.model_name,
         out.applied,
-        Some(if out.applied { "APPLIED" } else { "APPLY_REFUSED" }),
+        Some(if out.applied {
+            "APPLIED"
+        } else {
+            "APPLY_REFUSED"
+        }),
         0,
         &resp,
         0,
@@ -914,13 +930,26 @@ mod tests {
     fn init_sample_repo(repo: &Path) -> PathBuf {
         let git_exe = resolve_git_exe();
         let run = |args: &[&str]| {
-            let out = Command::new(&git_exe).current_dir(repo).args(args).output().unwrap();
-            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(&git_exe)
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run(&["init", "-b", "main"]);
         run(&["config", "user.name", "Tester"]);
         run(&["config", "user.email", "tester@example.com"]);
-        fs::write(repo.join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        fs::write(
+            repo.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
         run(&["add", "-A"]);
         run(&["commit", "-m", "initial"]);
         git_exe
@@ -1003,7 +1032,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r2["accepted"], false);
-        assert!(r2["reason"].as_str().unwrap().contains("architecture_rewrite"));
+        assert!(r2["reason"]
+            .as_str()
+            .unwrap()
+            .contains("architecture_rewrite"));
 
         // Dirty repo -> refused.
         fs::write(repo.join("dirty.txt"), "x").unwrap();
@@ -1189,7 +1221,10 @@ mod tests {
             root_sandbox_dir: String::new(),
             log_dir: log_dir.to_string_lossy().to_string(),
             handoff_path: String::new(),
-            compact_handoff_path: log_dir.join("handoff.compact.json").to_string_lossy().to_string(),
+            compact_handoff_path: log_dir
+                .join("handoff.compact.json")
+                .to_string_lossy()
+                .to_string(),
             tasks: vec![TaskSummary {
                 name: "task".to_string(),
                 agent_name: "cinis".to_string(),
@@ -1254,13 +1289,26 @@ mod tests {
             "summary_path": log_dir.join("summary.json").to_string_lossy(),
             "log_dir": log_dir.to_string_lossy(),
         });
-        fs::write(log_dir.join("summary.json"), serde_json::to_string_pretty(&summary).unwrap()).unwrap();
-        fs::write(log_dir.join("handoff.compact.json"), serde_json::to_string_pretty(&compact).unwrap()).unwrap();
+        fs::write(
+            log_dir.join("summary.json"),
+            serde_json::to_string_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            log_dir.join("handoff.compact.json"),
+            serde_json::to_string_pretty(&compact).unwrap(),
+        )
+        .unwrap();
         let mut st = orchestrate::JobState::new("sample", &dir, 1, &log_dir, 1);
         st.state = "finished".to_string();
         st.overall_status = Some("PASS".to_string());
         st.exit_code = Some(0);
-        st.compact_handoff_path = Some(log_dir.join("handoff.compact.json").to_string_lossy().to_string());
+        st.compact_handoff_path = Some(
+            log_dir
+                .join("handoff.compact.json")
+                .to_string_lossy()
+                .to_string(),
+        );
         orchestrate::write_job_state(&log_dir, &st).unwrap();
 
         let res = delegation_result(&cfg, &job_id).unwrap();
@@ -1271,7 +1319,9 @@ mod tests {
         let applied = apply_delegation(&cfg, &job_id).unwrap();
         assert_eq!(applied["applied"], true, "apply failed: {applied}");
         assert_eq!(applied["branch"], task_branch);
-        assert!(fs::read_to_string(repo.join("lib.rs")).unwrap().contains("fn zero"));
+        assert!(fs::read_to_string(repo.join("lib.rs"))
+            .unwrap()
+            .contains("fn zero"));
 
         // Verify a RETURNED job is refused and returns its branch name.
         let ret_compact = json!({
@@ -1320,12 +1370,25 @@ mod tests {
         ret_summary.run_number = 2;
         ret_summary.overall_status = "FAIL".to_string();
         ret_summary.log_dir = ret_dir.to_string_lossy().to_string();
-        fs::write(ret_dir.join("summary.json"), serde_json::to_string_pretty(&ret_summary).unwrap()).unwrap();
-        fs::write(ret_dir.join("handoff.compact.json"), serde_json::to_string_pretty(&ret_compact).unwrap()).unwrap();
+        fs::write(
+            ret_dir.join("summary.json"),
+            serde_json::to_string_pretty(&ret_summary).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            ret_dir.join("handoff.compact.json"),
+            serde_json::to_string_pretty(&ret_compact).unwrap(),
+        )
+        .unwrap();
         let mut ret_st = orchestrate::JobState::new("sample", &dir, 2, &ret_dir, 1);
         ret_st.state = "finished".to_string();
         ret_st.overall_status = Some("FAIL".to_string());
-        ret_st.compact_handoff_path = Some(ret_dir.join("handoff.compact.json").to_string_lossy().to_string());
+        ret_st.compact_handoff_path = Some(
+            ret_dir
+                .join("handoff.compact.json")
+                .to_string_lossy()
+                .to_string(),
+        );
         orchestrate::write_job_state(&ret_dir, &ret_st).unwrap();
 
         let refused = apply_delegation(&cfg, "sample__run-2").unwrap();
@@ -1359,7 +1422,9 @@ mod tests {
             std::time::Duration::from_millis(20),
         )
         .unwrap();
-        assert!(matches!(to, WaitOutcome::TimedOut(s) if s.job_id == "fast__run-1" && s.state == "running"));
+        assert!(
+            matches!(to, WaitOutcome::TimedOut(s) if s.job_id == "fast__run-1" && s.state == "running")
+        );
         let still_there = orchestrate::resolve_job_state(&logs, "fast__run-1", None).unwrap();
         assert_eq!(still_there.state, "running");
 

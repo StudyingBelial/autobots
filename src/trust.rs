@@ -89,8 +89,12 @@ pub fn ledger_path(cfg: &Config) -> PathBuf {
 
 fn append_entry(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create ledger directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create ledger directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
     let line = serde_json::to_string(entry)
         .map_err(|e| format!("Failed to serialize ledger entry: {e}"))?;
@@ -190,7 +194,12 @@ pub fn detect_fixed_later(
     let log = match crate::git::git_cmd(
         git_exe,
         project_dir,
-        &["log", &format!("-n{limit}"), &since_arg, "--pretty=format:%H%x1f%s%x1f%b%x1e"],
+        &[
+            "log",
+            &format!("-n{limit}"),
+            &since_arg,
+            "--pretty=format:%H%x1f%s%x1f%b%x1e",
+        ],
     ) {
         Ok(out) if out.success => out.stdout,
         _ => return Vec::new(),
@@ -219,7 +228,9 @@ pub fn detect_fixed_later(
         let marker = format!("autobots: apply {job_id}");
         let applied_idx = commits.iter().position(|(sha, subj, _)| {
             (!commit_sha.is_empty() && sha.starts_with(&commit_sha))
-                || subj.to_ascii_lowercase().contains(&marker.to_ascii_lowercase())
+                || subj
+                    .to_ascii_lowercase()
+                    .contains(&marker.to_ascii_lowercase())
         });
         let Some(idx) = applied_idx else {
             continue;
@@ -228,7 +239,13 @@ pub fn detect_fixed_later(
         let applied_files: std::collections::BTreeSet<String> = crate::git::git_cmd(
             git_exe,
             project_dir,
-            &["diff-tree", "--no-commit-id", "--name-only", "-r", applied_sha],
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                applied_sha,
+            ],
         )
         .ok()
         .filter(|o| o.success)
@@ -251,14 +268,25 @@ pub fn detect_fixed_later(
                 && (combined.contains(&job_id.to_ascii_lowercase())
                     || combined.contains(&short_applied.to_ascii_lowercase()))
             {
-                reason = Some(format!("reverted by commit {}", &later_sha[..later_sha.len().min(8)]));
+                reason = Some(format!(
+                    "reverted by commit {}",
+                    &later_sha[..later_sha.len().min(8)]
+                ));
                 break;
             }
-            if !applied_files.is_empty() && (combined.contains("fix") || combined.contains("rework")) {
+            if !applied_files.is_empty()
+                && (combined.contains("fix") || combined.contains("rework"))
+            {
                 let later_files: std::collections::BTreeSet<String> = crate::git::git_cmd(
                     git_exe,
                     project_dir,
-                    &["diff-tree", "--no-commit-id", "--name-only", "-r", later_sha],
+                    &[
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        later_sha,
+                    ],
                 )
                 .ok()
                 .filter(|o| o.success)
@@ -271,7 +299,8 @@ pub fn detect_fixed_later(
                         .collect()
                 })
                 .unwrap_or_default();
-                let overlap: Vec<String> = applied_files.intersection(&later_files).cloned().collect();
+                let overlap: Vec<String> =
+                    applied_files.intersection(&later_files).cloned().collect();
                 if !overlap.is_empty() {
                     reason = Some(format!(
                         "reworked in commit {} ({})",
@@ -309,14 +338,23 @@ pub fn load_entries(path: &Path) -> Result<Vec<LedgerEntry>, String> {
     let reader = BufReader::new(file);
     let mut out = Vec::new();
     for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res
-            .map_err(|e| format!("Failed reading ledger {} line {}: {e}", path.display(), idx + 1))?;
+        let line = line_res.map_err(|e| {
+            format!(
+                "Failed reading ledger {} line {}: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let entry: LedgerEntry = serde_json::from_str(trimmed).map_err(|e| {
-            format!("Invalid ledger JSON in {} line {}: {e}", path.display(), idx + 1)
+            format!(
+                "Invalid ledger JSON in {} line {}: {e}",
+                path.display(),
+                idx + 1
+            )
         })?;
         out.push(entry);
     }
@@ -460,10 +498,22 @@ mod tests {
 
     #[test]
     fn feedback_verdict_parses_valid_and_rejects_invalid() {
-        assert_eq!(FeedbackVerdict::parse("accepted").unwrap(), FeedbackVerdict::Accepted);
-        assert_eq!(FeedbackVerdict::parse("REJECTED").unwrap(), FeedbackVerdict::Rejected);
-        assert_eq!(FeedbackVerdict::parse("fixed_later").unwrap(), FeedbackVerdict::FixedLater);
-        assert_eq!(FeedbackVerdict::parse("fixed-later").unwrap(), FeedbackVerdict::FixedLater);
+        assert_eq!(
+            FeedbackVerdict::parse("accepted").unwrap(),
+            FeedbackVerdict::Accepted
+        );
+        assert_eq!(
+            FeedbackVerdict::parse("REJECTED").unwrap(),
+            FeedbackVerdict::Rejected
+        );
+        assert_eq!(
+            FeedbackVerdict::parse("fixed_later").unwrap(),
+            FeedbackVerdict::FixedLater
+        );
+        assert_eq!(
+            FeedbackVerdict::parse("fixed-later").unwrap(),
+            FeedbackVerdict::FixedLater
+        );
         assert!(FeedbackVerdict::parse("maybe").is_err());
     }
 

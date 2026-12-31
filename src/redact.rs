@@ -228,8 +228,7 @@ fn redact_kv_pairs(input: &str) -> String {
             let key_start = i;
             let mut key_end = i;
             while key_end < bytes.len()
-                && (bytes[key_end].is_ascii_alphanumeric()
-                    || matches!(bytes[key_end], b'_' | b'-'))
+                && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
             {
                 key_end += 1;
             }
@@ -265,7 +264,19 @@ fn redact_kv_pairs(input: &str) -> String {
                             if b == q {
                                 break;
                             }
-                        } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'') {
+                        } else if matches!(
+                            b,
+                            b' ' | b'\t'
+                                | b'\r'
+                                | b'\n'
+                                | b','
+                                | b';'
+                                | b')'
+                                | b']'
+                                | b'}'
+                                | b'"'
+                                | b'\''
+                        ) {
                             break;
                         }
                         v_end += 1;
@@ -277,7 +288,10 @@ fn redact_kv_pairs(input: &str) -> String {
                         || val.starts_with('[')
                         || val.starts_with('$')
                         || val.starts_with('%')
-                        || matches!(val_lower.as_str(), "local" | "none" | "dummy" | "test" | "false" | "true");
+                        || matches!(
+                            val_lower.as_str(),
+                            "local" | "none" | "dummy" | "test" | "false" | "true"
+                        );
                     if !skip {
                         out.push_str(&input[key_start..v_start]);
                         out.push_str(REDACTED);

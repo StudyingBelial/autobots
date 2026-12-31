@@ -119,7 +119,11 @@ fn is_unc_or_device_path(s: &str) -> bool {
     }
     if s.starts_with("//") && s.len() >= 4 {
         // Avoid matching "// comment" (space after //).
-        return s.as_bytes().get(2).map(|b| !b.is_ascii_whitespace() && *b != b'/').unwrap_or(false);
+        return s
+            .as_bytes()
+            .get(2)
+            .map(|b| !b.is_ascii_whitespace() && *b != b'/')
+            .unwrap_or(false);
     }
     false
 }
@@ -129,11 +133,7 @@ fn is_unc_or_device_path(s: &str) -> bool {
 fn parse_msys_path(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     // /c/... (require trailing slash so bare flags like `cmd /c` are NOT matched).
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b'/'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
         let drive = (bytes[1] as char).to_ascii_lowercase();
         let rest = s[3..].replace('/', "\\");
         return Some(format!("{drive}:\\{rest}"));
@@ -177,7 +177,11 @@ fn classify_and_normalize_path(raw: &str, worktree_root: &str) -> Option<String>
         return Some(normalize_win_path_str(&win));
     }
     if has_parent_traversal_segment(trimmed) {
-        let joined = format!("{}\\{}", worktree_root.trim_end_matches('\\'), trimmed.replace('/', "\\"));
+        let joined = format!(
+            "{}\\{}",
+            worktree_root.trim_end_matches('\\'),
+            trimmed.replace('/', "\\")
+        );
         return Some(lexical_normalize_win(&joined));
     }
     None
@@ -233,7 +237,10 @@ fn tokenize_command_preserving_quotes(cmd: &str) -> Vec<String> {
         let start = i;
         while i < chars.len()
             && !chars[i].is_whitespace()
-            && !matches!(chars[i], ';' | '|' | '&' | ',' | '(' | ')' | '<' | '>' | '=' | '"' | '\'')
+            && !matches!(
+                chars[i],
+                ';' | '|' | '&' | ',' | '(' | ')' | '<' | '>' | '=' | '"' | '\''
+            )
         {
             i += 1;
         }
@@ -262,7 +269,10 @@ fn collect_tool_paths(
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                if matches!(k.as_str(), "path" | "file_path" | "target" | "filePath" | "cwd") {
+                if matches!(
+                    k.as_str(),
+                    "path" | "file_path" | "target" | "filePath" | "cwd"
+                ) {
                     if let Some(s) = v.as_str() {
                         if let Some(norm) = classify_and_normalize_path(s, worktree_root) {
                             if !is_path_inside_allowed(&norm, allowed_roots) {
@@ -421,7 +431,10 @@ pub fn scan_events(
             } else if matches!(stop_reason, "stop" | "toolUse") {
                 fatal_stream_error = None;
             }
-            if let Some(content) = val.pointer("/message/content").or_else(|| val.get("content")) {
+            if let Some(content) = val
+                .pointer("/message/content")
+                .or_else(|| val.get("content"))
+            {
                 if let Some(text) = extract_text_from_value(content) {
                     if !text.trim().is_empty() {
                         last_message = text;
@@ -454,7 +467,11 @@ pub fn scan_events(
     if worker_status == "UNKNOWN" && fatal_stream_error.is_some() {
         worker_status = "FAIL".to_string();
     }
-    (worker_status, last_message, out_of_repo.into_iter().collect())
+    (
+        worker_status,
+        last_message,
+        out_of_repo.into_iter().collect(),
+    )
 }
 
 pub fn audit_task(
@@ -598,11 +615,26 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
 
-        assert!(refs.contains(&r"\\server\share\secret.txt".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&"//fileserver/private/key.pem".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&r"\\?\UNC\srv\share\data.csv".to_string()), "refs: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("lib.rs")), "allowed extended-length path should pass: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("example.com")), "https URL should not false-positive: {refs:?}");
+        assert!(
+            refs.contains(&r"\\server\share\secret.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"//fileserver/private/key.pem".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&r"\\?\UNC\srv\share\data.csv".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("lib.rs")),
+            "allowed extended-length path should pass: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("example.com")),
+            "https URL should not false-positive: {refs:?}"
+        );
     }
 
     #[test]
@@ -625,11 +657,26 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
 
-        assert!(refs.contains(&"/c/repo/secret.txt".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&"/cygdrive/d/private/notes.md".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&"/mnt/c/repo/env.local".to_string()), "refs: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("lib.rs")), "allowed msys worktree path should pass: {refs:?}");
-        assert!(!refs.iter().any(|r| r == "/c"), "cmd /c flag must not false-positive: {refs:?}");
+        assert!(
+            refs.contains(&"/c/repo/secret.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"/cygdrive/d/private/notes.md".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"/mnt/c/repo/env.local".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("lib.rs")),
+            "allowed msys worktree path should pass: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r == "/c"),
+            "cmd /c flag must not false-positive: {refs:?}"
+        );
     }
 
     #[test]
@@ -652,11 +699,26 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
 
-        assert!(refs.contains(&r"..\secret.txt".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&"../../repo/secret.txt".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&r"C:\wt\t1\..\..\repo\secret.txt".to_string()), "refs: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("lib.rs")), "in-worktree normalized path should pass: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("HEAD~1..HEAD")), "git range should not false-positive: {refs:?}");
+        assert!(
+            refs.contains(&r"..\secret.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&"../../repo/secret.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&r"C:\wt\t1\..\..\repo\secret.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("lib.rs")),
+            "in-worktree normalized path should pass: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("HEAD~1..HEAD")),
+            "git range should not false-positive: {refs:?}"
+        );
     }
 
     #[test]
@@ -678,9 +740,21 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
 
-        assert!(refs.contains(&r"C:\My Repo\secret file.txt".to_string()), "refs: {refs:?}");
-        assert!(refs.contains(&r"C:\repo\secret.txt".to_string()), "second unquoted arg must be caught: {refs:?}");
-        assert!(refs.contains(&r"..\My Secret Dir\key.txt".to_string()), "refs: {refs:?}");
-        assert!(!refs.iter().any(|r| r.contains("My Worktree")), "allowed quoted path with space should pass: {refs:?}");
+        assert!(
+            refs.contains(&r"C:\My Repo\secret file.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            refs.contains(&r"C:\repo\secret.txt".to_string()),
+            "second unquoted arg must be caught: {refs:?}"
+        );
+        assert!(
+            refs.contains(&r"..\My Secret Dir\key.txt".to_string()),
+            "refs: {refs:?}"
+        );
+        assert!(
+            !refs.iter().any(|r| r.contains("My Worktree")),
+            "allowed quoted path with space should pass: {refs:?}"
+        );
     }
 }

@@ -67,8 +67,7 @@ pub fn parse_task_card(raw: &str) -> Result<TaskCard, String> {
 pub fn load_task_card(path: &Path) -> Result<TaskCard, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read task card {}: {e}", path.display()))?;
-    parse_task_card(&raw)
-        .map_err(|e| format!("Invalid task card {}: {e}", path.display()))
+    parse_task_card(&raw).map_err(|e| format!("Invalid task card {}: {e}", path.display()))
 }
 
 pub fn normalize_task_card(card: &mut TaskCard) -> Result<(), String> {

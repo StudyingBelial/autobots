@@ -91,9 +91,15 @@ pub fn recommend_next_step(reason_code: &str, outcome: DelegationOutcome) -> Nex
     }
     match reason_code {
         "security_violation" => NextStep::TakeOver,
-        "precheck_refused" | "worker_blocked" | "needs_scope_expansion" | "zero_tests"
+        "precheck_refused"
+        | "worker_blocked"
+        | "needs_scope_expansion"
+        | "zero_tests"
         | "missing_test_case" => NextStep::Rescope,
-        "acceptance_test_failed" | "timeout" | "missing_status" | "arch_violation"
+        "acceptance_test_failed"
+        | "timeout"
+        | "missing_status"
+        | "arch_violation"
         | "worker_process_error" => NextStep::Escalate,
         _ => NextStep::TakeOver,
     }
@@ -223,10 +229,17 @@ pub fn format_receipt_with_limit(
     }
 
     if !input.unverified_checks.is_empty() && lines.len() < 5 {
-        lines.push(format!("unverified: {}", input.unverified_checks.join(", ")));
+        lines.push(format!(
+            "unverified: {}",
+            input.unverified_checks.join(", ")
+        ));
     }
 
-    if let Some(branch) = input.branch.map(sanitize_single_line).filter(|b| !b.is_empty()) {
+    if let Some(branch) = input
+        .branch
+        .map(sanitize_single_line)
+        .filter(|b| !b.is_empty())
+    {
         if lines.len() < 5 {
             lines.push(format!("branch: {branch}"));
         }
@@ -401,10 +414,7 @@ pub struct CompactHandoff {
     pub log_dir: String,
 }
 
-fn build_next_step_hints(
-    summary: &RunSummary,
-    tasks: &[CompactTaskSummary],
-) -> Vec<String> {
+fn build_next_step_hints(summary: &RunSummary, tasks: &[CompactTaskSummary]) -> Vec<String> {
     let mut hints = Vec::new();
     match summary.overall_status.as_str() {
         "PASS" => {
@@ -447,10 +457,7 @@ fn build_next_step_hints(
                 .map(|t| t.name.as_str())
                 .collect();
             if !failing.is_empty() {
-                hints.push(format!(
-                    "Failed/incomplete tasks: {}.",
-                    failing.join(", ")
-                ));
+                hints.push(format!("Failed/incomplete tasks: {}.", failing.join(", ")));
             }
             hints.push(format!(
                 "Re-run only failed/blocked tasks with: autobots resume {}",
@@ -642,13 +649,24 @@ pub fn write_handoff(
     report: &HandoffReport,
 ) -> Result<(PathBuf, PathBuf, RunSummary), String> {
     let date_str = Local::now().format("%Y-%m-%d").to_string();
-    let file_name = format!("{}_{}_run-{}.md", report.job_name, date_str, report.run_number);
+    let file_name = format!(
+        "{}_{}_run-{}.md",
+        report.job_name, date_str, report.run_number
+    );
 
-    fs::create_dir_all(handoff_dir)
-        .map_err(|e| format!("Failed to create handoff dir {}: {e}", handoff_dir.display()))?;
+    fs::create_dir_all(handoff_dir).map_err(|e| {
+        format!(
+            "Failed to create handoff dir {}: {e}",
+            handoff_dir.display()
+        )
+    })?;
     let log_handoff_dir = run_log_dir.join("hand off");
-    fs::create_dir_all(&log_handoff_dir)
-        .map_err(|e| format!("Failed to create log handoff dir {}: {e}", log_handoff_dir.display()))?;
+    fs::create_dir_all(&log_handoff_dir).map_err(|e| {
+        format!(
+            "Failed to create log handoff dir {}: {e}",
+            log_handoff_dir.display()
+        )
+    })?;
 
     let unsecure_count = report.tasks.iter().filter(|t| !t.audit.secure).count();
     let overall_security = if unsecure_count == 0 {
@@ -667,14 +685,18 @@ pub fn write_handoff(
         .filter(|t| {
             !t.skipped
                 && !t.reused
-                && (!t.run_result.success()
-                    || !t.audit.worker_status.eq_ignore_ascii_case("PASS"))
+                && (!t.run_result.success() || !t.audit.worker_status.eq_ignore_ascii_case("PASS"))
         })
         .count();
     let test_failures = report
         .tasks
         .iter()
-        .filter(|t| t.test_result.as_ref().map(|r| !r.success()).unwrap_or(false))
+        .filter(|t| {
+            t.test_result
+                .as_ref()
+                .map(|r| !r.success())
+                .unwrap_or(false)
+        })
         .count();
     let merge_failures = report.tasks.iter().filter(|t| t.merge_failed).count();
     let total_retries: u32 = report
@@ -699,8 +721,14 @@ pub fn write_handoff(
     run_telemetry.ensure_totals();
 
     let mut md = String::new();
-    md.push_str(&format!("# Handoff: {} (run-{})\n\n", report.job_name, report.run_number));
-    md.push_str(&format!("- Date: {}\n", Local::now().format("%Y-%m-%d %H:%M:%S")));
+    md.push_str(&format!(
+        "# Handoff: {} (run-{})\n\n",
+        report.job_name, report.run_number
+    ));
+    md.push_str(&format!(
+        "- Date: {}\n",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
     md.push_str(&format!("- Job: {}\n", report.job_name));
     md.push_str(&format!("- Run: {}\n", report.run_number));
     if let Some(prev) = report.resumed_from_run {
@@ -727,8 +755,13 @@ pub fn write_handoff(
     ));
     md.push_str(&format!("- Base branch: {}\n", report.base_branch));
     md.push_str(&format!("- Job branch: {}\n", report.job_branch));
-    md.push_str(&format!("- Dependency mode: {:?}\n", report.dependency_mode));
-    md.push_str(&format!("- Overall security: {overall_security} ({unsecure_count} unsecure task(s))\n"));
+    md.push_str(&format!(
+        "- Dependency mode: {:?}\n",
+        report.dependency_mode
+    ));
+    md.push_str(&format!(
+        "- Overall security: {overall_security} ({unsecure_count} unsecure task(s))\n"
+    ));
     md.push_str(&format!("- Total retries: {total_retries}\n"));
     if effective_run_duration_ms > 0 {
         md.push_str(&format!(
@@ -780,7 +813,9 @@ pub fn write_handoff(
     }
 
     md.push_str("\n## Task Summary\n\n");
-    md.push_str("| Task | Agent | Attempts | Process | Worker Status | Security | Test | Branch |\n");
+    md.push_str(
+        "| Task | Agent | Attempts | Process | Worker Status | Security | Test | Branch |\n",
+    );
     md.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
     for task in &report.tasks {
         let sec = if task.audit.secure {
@@ -891,7 +926,11 @@ pub fn write_handoff(
                     a.worker_status,
                     a.security,
                     a.test_result,
-                    if a.resumed_session { "continued" } else { "fresh" },
+                    if a.resumed_session {
+                        "continued"
+                    } else {
+                        "fresh"
+                    },
                     if a.failure_reasons.is_empty() {
                         "-".to_string()
                     } else {
@@ -988,8 +1027,12 @@ pub fn write_handoff(
     let log_copy_path = log_handoff_dir.join(&file_name);
     fs::write(&primary_path, &md)
         .map_err(|e| format!("Failed to write handoff {}: {e}", primary_path.display()))?;
-    fs::write(&log_copy_path, &md)
-        .map_err(|e| format!("Failed to write handoff copy {}: {e}", log_copy_path.display()))?;
+    fs::write(&log_copy_path, &md).map_err(|e| {
+        format!(
+            "Failed to write handoff copy {}: {e}",
+            log_copy_path.display()
+        )
+    })?;
 
     let summary_tasks: Vec<TaskSummary> = report
         .tasks
@@ -1034,7 +1077,10 @@ pub fn write_handoff(
     let exit_code = exit_code_for_status(&overall_status);
 
     let job_id = make_job_id(&report.job_name, report.run_number);
-    let compact_file_name = format!("{}_{}_run-{}.compact.json", report.job_name, date_str, report.run_number);
+    let compact_file_name = format!(
+        "{}_{}_run-{}.compact.json",
+        report.job_name, date_str, report.run_number
+    );
     let compact_log_path = run_log_dir.join("handoff.compact.json");
     let compact_primary_path = handoff_dir.join(&compact_file_name);
     let summary_path = run_log_dir.join("summary.json");
@@ -1042,13 +1088,17 @@ pub fn write_handoff(
     let summary = RunSummary {
         job_id,
         job_name: report.job_name.clone(),
-        job_dir: strip_win_prefix(&report.job_dir).to_string_lossy().to_string(),
+        job_dir: strip_win_prefix(&report.job_dir)
+            .to_string_lossy()
+            .to_string(),
         run_number: report.run_number,
         timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         agent_name: report.agent_name.clone(),
         model_name: report.model_name.clone(),
         prompt_version: report.prompt_version.clone(),
-        project_dir: strip_win_prefix(&report.project_dir).to_string_lossy().to_string(),
+        project_dir: strip_win_prefix(&report.project_dir)
+            .to_string_lossy()
+            .to_string(),
         base_branch: report.base_branch.clone(),
         job_branch: report.job_branch.clone(),
         dependency_mode: format!("{:?}", report.dependency_mode),
@@ -1066,9 +1116,15 @@ pub fn write_handoff(
         merge_failures,
         setup_failed,
         root_sandbox_dir: report.root_sandbox_dir.clone(),
-        log_dir: strip_win_prefix(&report.run_log_dir).to_string_lossy().to_string(),
-        handoff_path: strip_win_prefix(&primary_path).to_string_lossy().to_string(),
-        compact_handoff_path: strip_win_prefix(&compact_log_path).to_string_lossy().to_string(),
+        log_dir: strip_win_prefix(&report.run_log_dir)
+            .to_string_lossy()
+            .to_string(),
+        handoff_path: strip_win_prefix(&primary_path)
+            .to_string_lossy()
+            .to_string(),
+        compact_handoff_path: strip_win_prefix(&compact_log_path)
+            .to_string_lossy()
+            .to_string(),
         tasks: summary_tasks,
     };
     write_run_summary(run_log_dir, &summary)?;
@@ -1145,7 +1201,10 @@ mod tests {
         };
 
         let res = write_handoff(&handoff_dir, &run_log_dir, &report);
-        assert!(res.is_err(), "expected summary.json write error to propagate");
+        assert!(
+            res.is_err(),
+            "expected summary.json write error to propagate"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1470,7 +1529,8 @@ mod tests {
             extra_secrets: Vec::new(),
         };
 
-        let (_md_path, _copy, summary) = write_handoff(&handoff_dir, &run_log_dir, &report).unwrap();
+        let (_md_path, _copy, summary) =
+            write_handoff(&handoff_dir, &run_log_dir, &report).unwrap();
         assert_eq!(summary.task_failures, 1);
         assert_eq!(summary.overall_status, "FAIL");
         assert_ne!(summary.exit_code, 0);
@@ -1514,8 +1574,12 @@ mod tests {
             unverified_checks: &["module_links"],
             branch: Some("task/demo/t1"),
         });
-        assert!(returned.lines().count() <= 5, "receipt exceeded 5 lines: {returned}");
-        assert!(returned.starts_with("RETURNED | 1 file | tests 1/3 | public API changed | review: full"));
+        assert!(
+            returned.lines().count() <= 5,
+            "receipt exceeded 5 lines: {returned}"
+        );
+        assert!(returned
+            .starts_with("RETURNED | 1 file | tests 1/3 | public API changed | review: full"));
         assert!(!returned.contains("third failure"));
 
         // Needs decision variant serializes cleanly.
@@ -1560,7 +1624,9 @@ mod tests {
         assert!(receipt.contains("code: acceptance_test_failed | next: escalate"));
         assert!(receipt.contains("assertion: assertion `left == right` failed"));
         assert!(receipt.contains("files: src/parser.rs, src/lexer.rs"));
-        assert!(receipt.contains("logs: C:/logs/demo/tasks/task | diff: C:/logs/demo/tasks/task/partial.diff"));
+        assert!(receipt.contains(
+            "logs: C:/logs/demo/tasks/task | diff: C:/logs/demo/tasks/task/partial.diff"
+        ));
         assert!(receipt.chars().count() <= 2000);
         assert!(receipt.lines().count() <= 5);
 

@@ -420,8 +420,12 @@ pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf, Stri
 }
 
 pub fn load_config(path: &Path) -> Result<Config, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read config {}: {e}. Run `autobots setup` first.", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Failed to read config {}: {e}. Run `autobots setup` first.",
+            path.display()
+        )
+    })?;
     let mut cfg: Config = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
 
@@ -434,16 +438,28 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         cfg.base_dir = base_dir.to_string_lossy().to_string();
     }
     if cfg.agents_dir.trim().is_empty() {
-        cfg.agents_dir = Path::new(&cfg.base_dir).join("agents").to_string_lossy().to_string();
+        cfg.agents_dir = Path::new(&cfg.base_dir)
+            .join("agents")
+            .to_string_lossy()
+            .to_string();
     }
     if cfg.skills_dir.trim().is_empty() {
-        cfg.skills_dir = Path::new(&cfg.base_dir).join("skills").to_string_lossy().to_string();
+        cfg.skills_dir = Path::new(&cfg.base_dir)
+            .join("skills")
+            .to_string_lossy()
+            .to_string();
     }
     if cfg.jobs_dir.trim().is_empty() {
-        cfg.jobs_dir = Path::new(&cfg.base_dir).join("jobs").to_string_lossy().to_string();
+        cfg.jobs_dir = Path::new(&cfg.base_dir)
+            .join("jobs")
+            .to_string_lossy()
+            .to_string();
     }
     if cfg.logs_dir.trim().is_empty() {
-        cfg.logs_dir = Path::new(&cfg.base_dir).join("logs").to_string_lossy().to_string();
+        cfg.logs_dir = Path::new(&cfg.base_dir)
+            .join("logs")
+            .to_string_lossy()
+            .to_string();
     }
     if cfg.base_branch.trim().is_empty() {
         cfg.base_branch = "main".to_string();
@@ -460,8 +476,12 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 
 pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create config directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create config directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
     let content = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -470,7 +490,11 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<(), String> {
 }
 
 pub fn normalize_base_url(raw: &str) -> String {
-    let mut v = raw.trim().trim_matches('"').trim_end_matches('/').to_string();
+    let mut v = raw
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches('/')
+        .to_string();
     if v.is_empty() {
         return "http://127.0.0.1:8080/v1".to_string();
     }
@@ -556,14 +580,38 @@ pub fn effective_worktrees_root(
 
 pub fn print_config(cfg: &Config, cfg_path: &Path) {
     println!("Config file:         {}", cfg_path.display());
-    println!("model_load_bat:      {}", if cfg.model_load_bat.is_empty() { "(none)" } else { &cfg.model_load_bat });
-    println!("model_unload_cmd:    {}", if cfg.model_unload_cmd.trim().is_empty() { "(none)" } else { &cfg.model_unload_cmd });
-    println!("model_name:          {}", if cfg.model_name.is_empty() { "(unset)" } else { &cfg.model_name });
+    println!(
+        "model_load_bat:      {}",
+        if cfg.model_load_bat.is_empty() {
+            "(none)"
+        } else {
+            &cfg.model_load_bat
+        }
+    );
+    println!(
+        "model_unload_cmd:    {}",
+        if cfg.model_unload_cmd.trim().is_empty() {
+            "(none)"
+        } else {
+            &cfg.model_unload_cmd
+        }
+    );
+    println!(
+        "model_name:          {}",
+        if cfg.model_name.is_empty() {
+            "(unset)"
+        } else {
+            &cfg.model_name
+        }
+    );
     println!("model_base_url:      {}", cfg.model_base_url);
     println!("model_health_url:    {}", cfg.model_health_url);
     println!("model_provider:      {}", cfg.model_provider);
     println!("model_api:           {}", cfg.model_api);
-    println!("model_api_key:       {}", crate::redact::mask_secret(&cfg.model_api_key));
+    println!(
+        "model_api_key:       {}",
+        crate::redact::mask_secret(&cfg.model_api_key)
+    );
     println!("model_start_timeout: {}", cfg.model_start_timeout);
     println!("task_timeout_secs:   {}", cfg.task_timeout_secs);
     println!("max_retries:         {}", cfg.max_retries);
@@ -764,7 +812,9 @@ pub fn add_extra_agents_dir(cfg: &mut Config, raw_path: &str) -> Result<String, 
         .unwrap_or_else(|_| trimmed.to_string());
 
     if cfg.agents_dir.eq_ignore_ascii_case(&resolved) {
-        return Err(format!("Directory is already the base agents_dir: {resolved}"));
+        return Err(format!(
+            "Directory is already the base agents_dir: {resolved}"
+        ));
     }
     if cfg
         .extra_agents_dirs
@@ -861,7 +911,11 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
             needs_pi_sync = true;
         }
         "model_api_key" => {
-            cfg.model_api_key = if val.is_empty() { "local".to_string() } else { val.to_string() };
+            cfg.model_api_key = if val.is_empty() {
+                "local".to_string()
+            } else {
+                val.to_string()
+            };
             needs_pi_sync = true;
         }
         "model_start_timeout" => {
@@ -948,9 +1002,7 @@ pub fn update_config_value(cfg: &mut Config, key: &str, raw_value: &str) -> Resu
             "true" | "1" | "yes" | "on" => cfg.notify_on_complete = true,
             "false" | "0" | "no" | "off" => cfg.notify_on_complete = false,
             _ => {
-                return Err(
-                    "notify_on_complete must be a boolean ('true' or 'false').".to_string(),
-                )
+                return Err("notify_on_complete must be a boolean ('true' or 'false').".to_string())
             }
         },
         other => {
@@ -1091,7 +1143,12 @@ mod tests {
         assert!(update_config_value(&mut cfg, "base_branch", "").is_err());
 
         let err = update_config_value(&mut cfg, "not_a_real_key", "x").unwrap_err();
-        for key in ["skills_dir", "root_sandbox_dir", "handoff_dir", "base_branch"] {
+        for key in [
+            "skills_dir",
+            "root_sandbox_dir",
+            "handoff_dir",
+            "base_branch",
+        ] {
             assert!(err.contains(key), "missing {key} in error: {err}");
         }
     }
@@ -1143,7 +1200,10 @@ mod tests {
         let (sandbox_root, effective) = effective_worktrees_root(&cfg, "demo", 2, log_dir);
         assert_eq!(
             sandbox_root,
-            PathBuf::from(r"C:\sandbox").join("demo").join("run-2").join("worktrees")
+            PathBuf::from(r"C:\sandbox")
+                .join("demo")
+                .join("run-2")
+                .join("worktrees")
         );
         assert_eq!(effective, r"C:\sandbox");
     }

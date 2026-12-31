@@ -190,11 +190,19 @@ pub fn sync_packaged_skills(target_dir: &Path, overwrite: bool) -> Result<usize,
     let Some(src_root) = packaged_skills_dir() else {
         return Ok(0);
     };
-    fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed to create skills directory {}: {e}", target_dir.display()))?;
+    fs::create_dir_all(target_dir).map_err(|e| {
+        format!(
+            "Failed to create skills directory {}: {e}",
+            target_dir.display()
+        )
+    })?;
     let mut synced = 0;
-    let entries = fs::read_dir(&src_root)
-        .map_err(|e| format!("Failed to read skills directory {}: {e}", src_root.display()))?;
+    let entries = fs::read_dir(&src_root).map_err(|e| {
+        format!(
+            "Failed to read skills directory {}: {e}",
+            src_root.display()
+        )
+    })?;
     for entry in entries.flatten() {
         let src_path = entry.path();
         let dst_path = target_dir.join(entry.file_name());
@@ -269,8 +277,12 @@ pub fn sync_packaged_agents_ex(
     let Some(src_root) = packaged_agents_dir() else {
         return Ok(0);
     };
-    fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed to create agents directory {}: {e}", target_dir.display()))?;
+    fs::create_dir_all(target_dir).map_err(|e| {
+        format!(
+            "Failed to create agents directory {}: {e}",
+            target_dir.display()
+        )
+    })?;
     let mut synced = 0;
     for agent in list_agents(&src_root) {
         let dest = target_dir.join(&agent.name);
@@ -298,7 +310,11 @@ pub fn resolve_profile(cfg: &Config, agent: &AgentInfo) -> AgentProfile {
 
     for skill in &agent.skill_paths {
         let s = skill.to_string_lossy().to_string();
-        if !profile.skills.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
+        if !profile
+            .skills
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&s))
+        {
             profile.skills.push(s);
         }
     }

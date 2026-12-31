@@ -174,7 +174,12 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("md")).unwrap_or(false))?;
+        .find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+        })?;
 
     let text = fs::read_to_string(&md_path).ok()?;
     let mut job_name = String::new();
@@ -234,7 +239,11 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
             in_table = true;
         } else if in_table && trimmed.starts_with("## ") {
             in_table = false;
-        } else if in_table && trimmed.starts_with('|') && !trimmed.starts_with("| Task |") && !trimmed.starts_with("| ---") {
+        } else if in_table
+            && trimmed.starts_with('|')
+            && !trimmed.starts_with("| Task |")
+            && !trimmed.starts_with("| ---")
+        {
             let cols: Vec<&str> = trimmed
                 .trim_matches('|')
                 .split('|')
@@ -275,8 +284,13 @@ fn parse_handoff_fallback(run_dir: &Path) -> Option<RunSummary> {
         return None;
     }
 
-    let overall_status =
-        compute_overall_status(setup_failed, task_failures, test_failures, merge_failures, &security);
+    let overall_status = compute_overall_status(
+        setup_failed,
+        task_failures,
+        test_failures,
+        merge_failures,
+        &security,
+    );
     let exit_code = exit_code_for_status(&overall_status);
     Some(RunSummary {
         job_id: make_job_id(&job_name, run_number),
@@ -433,7 +447,10 @@ pub fn print_runs(runs: &[RunSummary]) {
 }
 
 pub fn print_run_detail(run: &RunSummary) {
-    println!("=== RUN DETAIL: {} (run-{}) ===", run.job_name, run.run_number);
+    println!(
+        "=== RUN DETAIL: {} (run-{}) ===",
+        run.job_name, run.run_number
+    );
     println!("Date:     {}", run.timestamp);
     println!("Agent:    {}", run.agent_name);
     println!("Model:    {}", run.model_name);
@@ -476,7 +493,16 @@ pub fn print_run_detail(run: &RunSummary) {
     }
     println!(
         "\n{:<18} {:<9} {:<5} {:<9} {:<7} {:<6} {:<15} {:<9} {:<9} {}",
-        "Task", "Agent", "Tries", "Tokens", "Tools", "Turns", "Process", "Worker", "Security", "Test"
+        "Task",
+        "Agent",
+        "Tries",
+        "Tokens",
+        "Tools",
+        "Turns",
+        "Process",
+        "Worker",
+        "Security",
+        "Test"
     );
     println!("{}", "-".repeat(118));
     for t in &run.tasks {
@@ -507,7 +533,16 @@ pub fn print_run_detail(run: &RunSummary) {
         };
         println!(
             "{:<18} {:<9} {:<5} {:<9} {:<7} {:<6} {:<15} {:<9} {:<9} {}",
-            t.name, agent_col, tries, tok_col, tools_col, turns_col, t.process, t.worker_status, t.security, t.test_result
+            t.name,
+            agent_col,
+            tries,
+            tok_col,
+            tools_col,
+            turns_col,
+            t.process,
+            t.worker_status,
+            t.security,
+            t.test_result
         );
     }
 }
@@ -521,7 +556,10 @@ mod tests {
         assert_eq!(compute_overall_status(false, 0, 0, 0, "SECURE"), "PASS");
         assert_eq!(exit_code_for_status("PASS"), EXIT_PASS);
 
-        assert_eq!(compute_overall_status(false, 0, 0, 0, "UNSECURE"), "UNSECURE");
+        assert_eq!(
+            compute_overall_status(false, 0, 0, 0, "UNSECURE"),
+            "UNSECURE"
+        );
         assert_eq!(exit_code_for_status("UNSECURE"), EXIT_UNSECURE);
 
         assert_eq!(compute_overall_status(false, 1, 0, 0, "UNSECURE"), "FAIL");
@@ -529,7 +567,10 @@ mod tests {
         assert_eq!(compute_overall_status(false, 0, 0, 1, "SECURE"), "FAIL");
         assert_eq!(exit_code_for_status("FAIL"), EXIT_FAIL);
 
-        assert_eq!(compute_overall_status(true, 1, 1, 1, "UNSECURE"), "SETUP_FAILED");
+        assert_eq!(
+            compute_overall_status(true, 1, 1, 1, "UNSECURE"),
+            "SETUP_FAILED"
+        );
         assert_eq!(exit_code_for_status("SETUP_FAILED"), EXIT_SETUP_FAILED);
     }
 

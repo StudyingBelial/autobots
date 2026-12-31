@@ -122,7 +122,9 @@ pub fn normalize_bound(raw: &str) -> Result<String, String> {
         return Ok(".".to_string());
     }
     if trimmed.starts_with('/') || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':') {
-        return Err(format!("write_bounds entry must be relative to the repository root: {raw}"));
+        return Err(format!(
+            "write_bounds entry must be relative to the repository root: {raw}"
+        ));
     }
     let clean = trimmed.strip_prefix("./").unwrap_or(trimmed);
     if clean.split('/').any(|part| part == "..") {
@@ -177,11 +179,17 @@ pub fn resolve_job_dir(input: &str, jobs_dir: &Path) -> Result<PathBuf, String> 
         jobs_dir.join(cleaned)
     };
     if !candidate.is_dir() {
-        return Err(format!("Job directory does not exist: {}", candidate.display()));
+        return Err(format!(
+            "Job directory does not exist: {}",
+            candidate.display()
+        ));
     }
-    candidate
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve job directory {}: {e}", candidate.display()))
+    candidate.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve job directory {}: {e}",
+            candidate.display()
+        )
+    })
 }
 
 pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
@@ -212,11 +220,17 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
     }
     let project_path = PathBuf::from(project_raw);
     if !project_path.is_dir() {
-        return Err(format!("Project directory does not exist: {}", project_path.display()));
+        return Err(format!(
+            "Project directory does not exist: {}",
+            project_path.display()
+        ));
     }
-    let project_dir = project_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve project_dir {}: {e}", project_path.display()))?;
+    let project_dir = project_path.canonicalize().map_err(|e| {
+        format!(
+            "Failed to resolve project_dir {}: {e}",
+            project_path.display()
+        )
+    })?;
 
     if manifest.execution_order.is_empty() {
         return Err("job.json field 'execution_order' must contain at least one task.".to_string());
@@ -248,7 +262,9 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
 
         if let Some(ref dep) = spec.depends_on {
             let dep_trimmed = dep.trim();
-            if !dep_trimmed.is_empty() && !tasks.iter().any(|t: &ValidatedTask| t.name == dep_trimmed) {
+            if !dep_trimmed.is_empty()
+                && !tasks.iter().any(|t: &ValidatedTask| t.name == dep_trimmed)
+            {
                 return Err(format!(
                     "Task '{task_name}' depends_on '{dep_trimmed}', which does not appear earlier in execution_order."
                 ));
@@ -261,12 +277,18 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
         }
         let instructions_path = task_dir.join("instructions.txt");
         if !instructions_path.is_file() {
-            return Err(format!("Missing instructions.txt in {}", task_dir.display()));
+            return Err(format!(
+                "Missing instructions.txt in {}",
+                task_dir.display()
+            ));
         }
         let prompt = fs::read_to_string(&instructions_path)
             .map_err(|e| format!("Failed to read {}: {e}", instructions_path.display()))?;
         if prompt.trim().is_empty() {
-            return Err(format!("instructions.txt is empty in {}", task_dir.display()));
+            return Err(format!(
+                "instructions.txt is empty in {}",
+                task_dir.display()
+            ));
         }
 
         let mut bounds = Vec::new();
@@ -310,10 +332,22 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
             name: task_name,
             instructions_path,
             write_bounds: bounds,
-            depends_on: spec.depends_on.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            agent: spec.agent.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            provider: spec.provider.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            model: spec.model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            depends_on: spec
+                .depends_on
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            agent: spec
+                .agent
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            provider: spec
+                .provider
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            model: spec
+                .model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             test_cmd: task_test_cmd,
             task_timeout_secs: spec.task_timeout_secs.filter(|t| *t > 0),
             max_retries: spec.max_retries,
@@ -344,7 +378,10 @@ pub fn load_job(job_dir: &Path) -> Result<LoadedJob, String> {
         name,
         job_dir: job_dir.to_path_buf(),
         project_dir,
-        agent: manifest.agent.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        agent: manifest
+            .agent
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         base_branch: manifest.base_branch.filter(|s| !s.trim().is_empty()),
         handoff_dir: manifest.handoff_dir.filter(|s| !s.trim().is_empty()),
         setup_cmd: manifest.setup_cmd.filter(|s| !s.trim().is_empty()),
@@ -364,8 +401,8 @@ fn validate_stop_on_list(items: &[String], context: &str) -> Result<Vec<String>,
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "-" {
             continue;
         }
-        let norm = normalize_stop_condition(trimmed)
-            .map_err(|e| format!("Invalid {context}: {e}"))?;
+        let norm =
+            normalize_stop_condition(trimmed).map_err(|e| format!("Invalid {context}: {e}"))?;
         if !out.contains(&norm) {
             out.push(norm);
         }
@@ -435,7 +472,10 @@ mod tests {
         let loaded = load_job(&job_dir).unwrap();
         assert_eq!(loaded.agent.as_deref(), Some("cinis"));
         assert_eq!(loaded.max_retries, Some(2));
-        assert_eq!(loaded.stop_on.as_deref(), Some(&["unsecure".to_string()][..]));
+        assert_eq!(
+            loaded.stop_on.as_deref(),
+            Some(&["unsecure".to_string()][..])
+        );
         assert_eq!(loaded.continue_session, Some(true));
 
         let t0 = &loaded.tasks[0];
@@ -454,7 +494,10 @@ mod tests {
         assert_eq!(t1.agent.as_deref(), Some("argus"));
         assert_eq!(t1.provider, None);
         assert_eq!(t1.model, None);
-        assert_eq!(t1.test_cmd, None, "empty string should disable inherited test_cmd");
+        assert_eq!(
+            t1.test_cmd, None,
+            "empty string should disable inherited test_cmd"
+        );
         assert_eq!(t1.task_timeout_secs, None);
         assert_eq!(t1.max_retries, None);
         assert_eq!(t1.stop_on, None);

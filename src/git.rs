@@ -35,9 +35,16 @@ pub fn strip_win_prefix(path: &Path) -> PathBuf {
 // --- preconditions ---
 
 pub fn verify_clean_repo(git_exe: &Path, project_dir: &Path) -> Result<String, String> {
-    let inside = git_cmd(git_exe, project_dir, &["rev-parse", "--is-inside-work-tree"])?;
+    let inside = git_cmd(
+        git_exe,
+        project_dir,
+        &["rev-parse", "--is-inside-work-tree"],
+    )?;
     if !inside.success || inside.stdout.trim() != "true" {
-        return Err(format!("Project directory is not a git repository: {}", project_dir.display()));
+        return Err(format!(
+            "Project directory is not a git repository: {}",
+            project_dir.display()
+        ));
     }
 
     let cdup = git_cmd(git_exe, project_dir, &["rev-parse", "--show-cdup"])?;
@@ -51,7 +58,11 @@ pub fn verify_clean_repo(git_exe: &Path, project_dir: &Path) -> Result<String, S
         ));
     }
 
-    let branch = git_cmd(git_exe, project_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let branch = git_cmd(
+        git_exe,
+        project_dir,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )?;
     if !branch.success || branch.stdout.trim().is_empty() {
         return Err("Repository HEAD is detached. Check out a branch before running.".to_string());
     }
@@ -61,7 +72,10 @@ pub fn verify_clean_repo(git_exe: &Path, project_dir: &Path) -> Result<String, S
         return Err(format!("git status failed: {}", status.stderr));
     }
     if !status.stdout.trim().is_empty() {
-        return Err("Working tree has uncommitted changes. Clean or commit them before running.".to_string());
+        return Err(
+            "Working tree has uncommitted changes. Clean or commit them before running."
+                .to_string(),
+        );
     }
 
     Ok(branch.stdout.trim().to_string())
@@ -71,9 +85,13 @@ pub fn verify_clean_repo(git_exe: &Path, project_dir: &Path) -> Result<String, S
 
 pub fn branch_exists(git_exe: &Path, repo: &Path, branch: &str) -> bool {
     let ref_name = format!("refs/heads/{branch}");
-    git_cmd(git_exe, repo, &["show-ref", "--verify", "--quiet", &ref_name])
-        .map(|o| o.success)
-        .unwrap_or(false)
+    git_cmd(
+        git_exe,
+        repo,
+        &["show-ref", "--verify", "--quiet", &ref_name],
+    )
+    .map(|o| o.success)
+    .unwrap_or(false)
 }
 
 pub fn create_job_branch(
@@ -94,7 +112,11 @@ pub fn create_job_branch(
     if branch_exists(git_exe, project_dir, &job_branch) {
         job_branch = format!("job/{job_name}-run-{run_number}");
     }
-    let check = git_cmd(git_exe, project_dir, &["check-ref-format", "--branch", &job_branch])?;
+    let check = git_cmd(
+        git_exe,
+        project_dir,
+        &["check-ref-format", "--branch", &job_branch],
+    )?;
     if !check.success {
         job_branch = format!("job/run-{run_number}");
     }
@@ -168,7 +190,11 @@ pub fn commit_worktree_changes(
 ) -> Result<bool, String> {
     let status = git_cmd(git_exe, wt_dir, &["status", "--porcelain", "-uall"])?;
     if !status.success {
-        return Err(format!("git status failed in {}: {}", wt_dir.display(), status.stderr));
+        return Err(format!(
+            "git status failed in {}: {}",
+            wt_dir.display(),
+            status.stderr
+        ));
     }
     if status.stdout.trim().is_empty() {
         return Ok(false);
@@ -176,7 +202,11 @@ pub fn commit_worktree_changes(
 
     let add = git_cmd(git_exe, wt_dir, &["add", "-A"])?;
     if !add.success {
-        return Err(format!("git add -A failed in {}: {}", wt_dir.display(), add.stderr));
+        return Err(format!(
+            "git add -A failed in {}: {}",
+            wt_dir.display(),
+            add.stderr
+        ));
     }
 
     let commit = if has_git_identity(git_exe, wt_dir) {
@@ -197,15 +227,23 @@ pub fn commit_worktree_changes(
         )?
     };
     if !commit.success {
-        return Err(format!("git commit failed in {}: {}", wt_dir.display(), commit.stderr));
+        return Err(format!(
+            "git commit failed in {}: {}",
+            wt_dir.display(),
+            commit.stderr
+        ));
     }
     Ok(true)
 }
 
 fn is_ancestor(git_exe: &Path, repo: &Path, maybe_ancestor: &str, target: &str) -> bool {
-    git_cmd(git_exe, repo, &["merge-base", "--is-ancestor", maybe_ancestor, target])
-        .map(|o| o.success)
-        .unwrap_or(false)
+    git_cmd(
+        git_exe,
+        repo,
+        &["merge-base", "--is-ancestor", maybe_ancestor, target],
+    )
+    .map(|o| o.success)
+    .unwrap_or(false)
 }
 
 pub fn merge_branch_into_job(
@@ -232,13 +270,20 @@ pub fn merge_branch_into_job(
                 committed: false,
                 merged: false,
                 failed: true,
-                note: format!("Failed to create merge worktree parent {}: {e}", parent.display()),
+                note: format!(
+                    "Failed to create merge worktree parent {}: {e}",
+                    parent.display()
+                ),
             };
         }
     }
     if merge_wt.exists() {
         let merge_wt_str = strip_win_prefix(&merge_wt).to_string_lossy().to_string();
-        let _ = git_cmd(git_exe, project_dir, &["worktree", "remove", "--force", &merge_wt_str]);
+        let _ = git_cmd(
+            git_exe,
+            project_dir,
+            &["worktree", "remove", "--force", &merge_wt_str],
+        );
         let _ = std::fs::remove_dir_all(&merge_wt);
         let _ = git_cmd(git_exe, project_dir, &["worktree", "prune"]);
     }
@@ -275,7 +320,14 @@ pub fn merge_branch_into_job(
         git_cmd(
             git_exe,
             &merge_wt,
-            &["merge", "--no-ff", "--no-edit", "-m", merge_msg, task_branch],
+            &[
+                "merge",
+                "--no-ff",
+                "--no-edit",
+                "-m",
+                merge_msg,
+                task_branch,
+            ],
         )
     } else {
         git_cmd(
@@ -323,7 +375,9 @@ pub fn merge_branch_into_job(
                 committed: false,
                 merged: false,
                 failed: true,
-                note: format!("Merge conflict merging '{task_branch}' into '{job_branch}': {detail}"),
+                note: format!(
+                    "Merge conflict merging '{task_branch}' into '{job_branch}': {detail}"
+                ),
             }
         }
         Err(e) => {
@@ -411,7 +465,14 @@ pub fn apply_branch_safely(
             git_cmd(
                 git_exe,
                 project_dir,
-                &["merge", "--no-ff", "--no-edit", "-m", merge_msg, task_branch],
+                &[
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    "-m",
+                    merge_msg,
+                    task_branch,
+                ],
             )
         } else {
             git_cmd(
@@ -576,7 +637,10 @@ pub struct WorktreeSnapshot {
 
 pub fn is_ignored_worktree_artifact(path: &str) -> bool {
     let norm = path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches("./").trim_end_matches('/').to_ascii_lowercase();
+    let trimmed = norm
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     trimmed == ".codegraph" || trimmed.starts_with(".codegraph/")
 }
 
@@ -611,15 +675,19 @@ fn unquote_git_path(p: &str) -> String {
 }
 
 pub fn snapshot_worktree(git_exe: &Path, wt_dir: &Path) -> Result<WorktreeSnapshot, String> {
-    let branch = git_cmd(git_exe, wt_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .map(|o| {
-            if o.success {
-                o.stdout.trim().to_string()
-            } else {
-                "DETACHED".to_string()
-            }
-        })
-        .unwrap_or_else(|_| "UNKNOWN".to_string());
+    let branch = git_cmd(
+        git_exe,
+        wt_dir,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )
+    .map(|o| {
+        if o.success {
+            o.stdout.trim().to_string()
+        } else {
+            "DETACHED".to_string()
+        }
+    })
+    .unwrap_or_else(|_| "UNKNOWN".to_string());
 
     let head_sha = git_cmd(git_exe, wt_dir, &["rev-parse", "HEAD"])
         .map(|o| o.stdout.trim().to_string())
@@ -691,10 +759,18 @@ mod tests {
         let r = git_cmd(&git_exe, repo, &["init", "-b", "main"]).unwrap();
         assert!(r.success, "{}", r.stderr);
         let _ = git_cmd(&git_exe, repo, &["config", "user.name", "Test User"]);
-        let _ = git_cmd(&git_exe, repo, &["config", "user.email", "test@example.com"]);
+        let _ = git_cmd(
+            &git_exe,
+            repo,
+            &["config", "user.email", "test@example.com"],
+        );
         fs::write(repo.join("README.md"), "hello\n").unwrap();
         assert!(git_cmd(&git_exe, repo, &["add", "-A"]).unwrap().success);
-        assert!(git_cmd(&git_exe, repo, &["commit", "-m", "initial"]).unwrap().success);
+        assert!(
+            git_cmd(&git_exe, repo, &["commit", "-m", "initial"])
+                .unwrap()
+                .success
+        );
         git_exe
     }
 
@@ -758,7 +834,10 @@ mod tests {
 
         let (_t2_branch, t2_wt) =
             create_task_worktree(&git_exe, &repo, &wts, &job_branch, &job_branch, "t2", 1).unwrap();
-        assert_eq!(fs::read_to_string(t2_wt.join("a.txt")).unwrap().trim(), "from t1");
+        assert_eq!(
+            fs::read_to_string(t2_wt.join("a.txt")).unwrap().trim(),
+            "from t1"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -799,7 +878,12 @@ mod tests {
         // t2 branches from t1_branch -> sees chained.txt
         let (_t2_branch, t2_wt) =
             create_task_worktree(&git_exe, &repo, &wts, &job_branch, &t1_branch, "t2", 1).unwrap();
-        assert_eq!(fs::read_to_string(t2_wt.join("chained.txt")).unwrap().trim(), "task1");
+        assert_eq!(
+            fs::read_to_string(t2_wt.join("chained.txt"))
+                .unwrap()
+                .trim(),
+            "task1"
+        );
 
         // job_branch itself does NOT have chained.txt
         let (_t3_branch, t3_wt) =
@@ -862,7 +946,11 @@ mod tests {
         )
         .unwrap();
         assert!(m2.failed);
-        assert!(m2.note.contains("README.md"), "unexpected note: {}", m2.note);
+        assert!(
+            m2.note.contains("README.md"),
+            "unexpected note: {}",
+            m2.note
+        );
         assert_eq!(current_head_branch(&git_exe, &repo), "main");
         assert!(!wts.join("_merge").exists());
 
@@ -957,14 +1045,27 @@ mod tests {
 
         fs::write(repo.join("other.txt"), "base moved\n").unwrap();
         assert!(commit_worktree_changes(&git_exe, &repo, "base moved cleanly").unwrap());
-        assert!(git_cmd(&git_exe, &repo, &["checkout", "-b", "feature-view"]).unwrap().success);
+        assert!(
+            git_cmd(&git_exe, &repo, &["checkout", "-b", "feature-view"])
+                .unwrap()
+                .success
+        );
 
-        let moved_clean = apply_branch_safely(&git_exe, &repo, &wts, "main", &t3_branch, "apply t3");
-        assert!(moved_clean.applied, "expected moved clean merge to succeed: {}", moved_clean.reason);
+        let moved_clean =
+            apply_branch_safely(&git_exe, &repo, &wts, "main", &t3_branch, "apply t3");
+        assert!(
+            moved_clean.applied,
+            "expected moved clean merge to succeed: {}",
+            moved_clean.reason
+        );
         assert_eq!(current_head_branch(&git_exe, &repo), "feature-view");
 
         // 4. Moved base with conflicting change is refused, aborted cleanly, and returns task branch.
-        assert!(git_cmd(&git_exe, &repo, &["checkout", "main"]).unwrap().success);
+        assert!(
+            git_cmd(&git_exe, &repo, &["checkout", "main"])
+                .unwrap()
+                .success
+        );
         let (t4_branch, t4_wt) =
             create_task_worktree(&git_exe, &repo, &wts, "job/d4", "main", "t4", 4).unwrap();
         fs::write(t4_wt.join("README.md"), "task 4 line\n").unwrap();
@@ -976,7 +1077,11 @@ mod tests {
         let conflict = apply_branch_safely(&git_exe, &repo, &wts, "main", &t4_branch, "apply t4");
         assert!(!conflict.applied);
         assert_eq!(conflict.branch, t4_branch);
-        assert!(conflict.reason.contains("README.md"), "unexpected reason: {}", conflict.reason);
+        assert!(
+            conflict.reason.contains("README.md"),
+            "unexpected reason: {}",
+            conflict.reason
+        );
         assert_eq!(current_head_branch(&git_exe, &repo), "main");
         assert!(verify_clean_repo(&git_exe, &repo).is_ok());
 
