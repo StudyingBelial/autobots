@@ -205,14 +205,14 @@ pub fn user_profile_dir() -> Result<PathBuf, String> {
 }
 
 pub fn default_base_dir() -> Result<PathBuf, String> {
-    Ok(user_profile_dir()?.join(".automationjob"))
+    Ok(user_profile_dir()?.join(".autobots"))
 }
 
 pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         return Ok(p.to_path_buf());
     }
-    if let Ok(env_path) = env::var("AUTOMATIONJOB_CONFIG") {
+    if let Ok(env_path) = env::var("AUTOBOTS_CONFIG") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
@@ -223,7 +223,7 @@ pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf, Stri
 
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read config {}: {e}. Run `automationjob setup` first.", path.display()))?;
+        .map_err(|e| format!("Failed to read config {}: {e}. Run `autobots setup` first.", path.display()))?;
     let mut cfg: Config = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
 

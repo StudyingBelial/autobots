@@ -50,7 +50,7 @@ fn split_args(line: &str) -> Vec<String> {
 // --- banner and help ---
 
 fn print_banner(config_override: Option<&Path>) {
-    println!("automationjob v{}", env!("CARGO_PKG_VERSION"));
+    println!("autobots v{}", env!("CARGO_PKG_VERSION"));
     if let Ok(cfg_path) = resolve_config_path(config_override) {
         if let Ok(cfg) = load_config(&cfg_path) {
             let model = if cfg.model_name.trim().is_empty() {
@@ -117,7 +117,7 @@ fn print_help() {
     println!("  /help");
     println!("      Show this help message");
     println!("  /exit | /quit");
-    println!("      Exit automationjob");
+    println!("      Exit autobots");
 }
 
 // --- command handlers ---
@@ -1215,7 +1215,7 @@ pub fn run_shell(config_override: Option<&Path>) -> Result<(), String> {
     print_banner(config_override);
 
     loop {
-        print!("automationjob> ");
+        print!("autobots> ");
         let _ = io::stdout().flush();
 
         let mut line = String::new();

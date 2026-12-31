@@ -107,7 +107,7 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.meta.outputs.version }}"
-          & "${{ steps.inno.outputs.iscc }}" "/DAppVersion=$version" "installer\automationjob.iss"
+          & "${{ steps.inno.outputs.iscc }}" "/DAppVersion=$version" "installer\autobots.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
           }
@@ -119,12 +119,12 @@ jobs:
           $stage = "dist\stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          Copy-Item "target\release\automationjob.exe" "$stage\automationjob.exe"
+          Copy-Item "target\release\autobots.exe" "$stage\autobots.exe"
           Copy-Item "agents" "$stage\agents" -Recurse
           Copy-Item ".agents\skills" "$stage\skills" -Recurse
           Copy-Item "LICENSE" "$stage\LICENSE"
 
-          $zipPath = "dist\automationjob-$version-windows-x64.zip"
+          $zipPath = "dist\autobots-$version-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           Remove-Item -Recurse -Force $stage
 
@@ -140,10 +140,10 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: automationjob ${{ steps.meta.outputs.tag }}
+          name: autobots ${{ steps.meta.outputs.tag }}
           make_latest: true
           generate_release_notes: true
           files: |
-            dist/automationjob-setup-*.exe
-            dist/automationjob-*-windows-x64.zip
+            dist/autobots-setup-*.exe
+            dist/autobots-*-windows-x64.zip
             dist/SHA256SUMS.txt

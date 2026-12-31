@@ -21,7 +21,7 @@ Recorded on 2026-12-31 at commit `5f3102d`.
   - `Get-Command codegraph` → not found.
   - Checked common install paths: `%APPDATA%\npm\codegraph{.cmd,.exe,}`, `%LOCALAPPDATA%\Programs\codegraph\codegraph.exe`, `%USERPROFILE%\.cargo\bin\codegraph.exe`, `%USERPROFILE%\.local\bin\codegraph{.exe,.cmd}`, `%USERPROFILE%\.pi\agent\bin\codegraph{.cmd,.exe}` → none present.
   - `npm.cmd list -g --depth=0` → lists only `corepack@0.37.0` and `npm@10.9.9` under `C:\Users\socia\AppData\Local\pi-node\current`.
-  - Repo search for `codegraph` → appears only in `markdowns/automationjob_delegation_roadmap.md`.
+  - Repo search for `codegraph` → appears only in `markdowns/autobots_delegation_roadmap.md`.
 
 ### Subcommand Availability
 

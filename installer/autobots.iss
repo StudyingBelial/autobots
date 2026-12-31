@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #define AppVersion "0.7.1"
 #endif
 
-#define AppName "automationjob"
-#define AppExeName "automationjob.exe"
+#define AppName "autobots"
+#define AppExeName "autobots.exe"
 #define AppPublisher "StudyingBelial"
-#define AppURL "https://github.com/StudyingBelial/automationjob"
+#define AppURL "https://github.com/StudyingBelial/autobots"
 #define EnvKey "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 
 [Setup]
@@ -29,7 +29,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
-OutputBaseFilename=automationjob-setup-{#AppVersion}-x64
+OutputBaseFilename=autobots-setup-{#AppVersion}-x64
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Languages]

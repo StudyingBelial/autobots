@@ -63,7 +63,7 @@ fn ensure_user_path_entry() {
             let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if status == "ADDED" {
                 println!("Added to user PATH: {dir_str}");
-                println!("Open a new terminal to run `automationjob` from anywhere.");
+                println!("Open a new terminal to run `autobots` from anywhere.");
             } else if status == "EXISTS" {
                 println!("Already on user PATH: {dir_str}");
             }
@@ -257,6 +257,6 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
     println!("Skills:   {}", skills_dir);
     println!("Jobs:     {}", jobs_dir);
     println!("Logs:     {}", logs_dir);
-    println!("Tip:      Run `automationjob` to open the terminal shell, or `/config` to change settings later.");
+    println!("Tip:      Run `autobots` to open the terminal shell, or `/config` to change settings later.");
     Ok(())
 }

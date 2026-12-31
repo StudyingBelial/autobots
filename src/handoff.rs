@@ -272,7 +272,7 @@ fn build_next_step_hints(
         }
         "SETUP_FAILED" => {
             hints.push(format!(
-                "Fix setup_cmd failure in '{}' logs, then re-run: automationjob resume {}",
+                "Fix setup_cmd failure in '{}' logs, then re-run: autobots resume {}",
                 summary.log_dir, summary.job_id
             ));
         }
@@ -287,7 +287,7 @@ fn build_next_step_hints(
                 flagged.join(", ")
             ));
             hints.push(format!(
-                "After resolving bounds violations, resume with: automationjob resume {}",
+                "After resolving bounds violations, resume with: autobots resume {}",
                 summary.job_id
             ));
         }
@@ -304,7 +304,7 @@ fn build_next_step_hints(
                 ));
             }
             hints.push(format!(
-                "Re-run only failed/blocked tasks with: automationjob resume {}",
+                "Re-run only failed/blocked tasks with: autobots resume {}",
                 summary.job_id
             ));
         }
@@ -966,7 +966,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("automationjob-handoff-{nanos}"));
+        let base = std::env::temp_dir().join(format!("autobots-handoff-{nanos}"));
         let handoff_dir = base.join("handoff");
         let run_log_dir = base.join("run");
         fs::create_dir_all(run_log_dir.join("summary.json")).unwrap();
@@ -1005,7 +1005,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("automationjob-handoff-retry-{nanos}"));
+        let base = std::env::temp_dir().join(format!("autobots-handoff-retry-{nanos}"));
         let handoff_dir = base.join("handoff");
         let run_log_dir = base.join("run-2");
         fs::create_dir_all(&run_log_dir).unwrap();
@@ -1237,7 +1237,7 @@ mod tests {
     #[test]
     fn write_handoff_marks_exit_zero_worker_fail_as_overall_fail() {
         let base = std::env::temp_dir().join(format!(
-            "automationjob-handoff-worker-fail-{}",
+            "autobots-handoff-worker-fail-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);

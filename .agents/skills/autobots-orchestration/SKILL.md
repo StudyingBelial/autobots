@@ -1,21 +1,21 @@
 ---
-name: automationjob-orchestration
+name: autobots-orchestration
 description: >-
-  Cold-orchestrate isolated background coding, research, and automation jobs on
-  native Windows via the local automationjob MCP server (or CLI) without burning
+  Cold-orchestrate isolated background coding, research, and autobotss on
+  native Windows via the local autobots MCP server (or CLI) without burning
   frontier tokens while local Pi agents run. Use when planning/creating jobs,
   delegating tasks to cinis/argus/sisyphus, checking detached job status or
   handoffs, inspecting diffs/logs/evals, cancelling/resuming runs, or running a
   post-run quality sweep.
 ---
 
-# Automationjob Orchestration
+# Autobots Orchestration
 
-Single unified skill for cold-orchestrating small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `automationjob`. Keep context light: read the focused reference file for the phase you are in instead of guessing schemas or rules.
+Single unified skill for cold-orchestrating small-context (64k) local `pi` workers (`cinis`, `argus`, `sisyphus`) through `autobots`. Keep context light: read the focused reference file for the phase you are in instead of guessing schemas or rules.
 
 ## Lean Delegation Loop (Default for Bounded Work)
 
-When running with `automationjob mcp --lean` (or calling the front-door tools in full mode), use the 3-tool loop:
+When running with `autobots mcp --lean` (or calling the front-door tools in full mode), use the 3-tool loop:
 
 1. **Delegate**: Call `delegate(card, project_dir)` with a strict `TaskCard`. It returns `{ accepted: true, job_id, status_path }` or a one-line refusal.
 2. **End the turn immediately**: **Never poll** in a loop while the local worker runs. Reuse detached execution and completion callbacks (`on_complete`, `sentinel`, `webhook`, `notify`).
@@ -56,15 +56,15 @@ Default: **keep work with the frontier** unless every check holds:
 
 Use this 4-step loop so zero frontier tokens are burned while local `pi` executes:
 
-1. **Validate first**: Call `automationjob_validate_job` with an inline `spec` (preferred — no manual folder authoring) or an existing `job` name/path. Confirm the target repo is a top-level git repo with a clean working tree and non-detached `HEAD`.
-2. **Submit detached**: Call `automationjob_run_job` with `detach: true` (default) and optional `notify`, `sentinel`, `webhook`, or `on_complete`.
+1. **Validate first**: Call `autobots_validate_job` with an inline `spec` (preferred — no manual folder authoring) or an existing `job` name/path. Confirm the target repo is a top-level git repo with a clean working tree and non-detached `HEAD`.
+2. **Submit detached**: Call `autobots_run_job` with `detach: true` (default) and optional `notify`, `sentinel`, `webhook`, or `on_complete`.
 3. **End the turn immediately**: Return `job_id` and `status_path` to the user. Do **not** poll in a loop while the local worker runs.
 4. **Inspect on follow-up / wake**:
-   - `automationjob_status` for live or finished state.
-   - `automationjob_get_handoff` for the compact machine-readable handoff (`include_markdown: true` only when full prose/diff is needed).
-   - Only if needed: `automationjob_logs`, `automationjob_diff`, `automationjob_cancel`, `automationjob_resume_job`, `automationjob_eval`, `automationjob_compare`.
+   - `autobots_status` for live or finished state.
+   - `autobots_get_handoff` for the compact machine-readable handoff (`include_markdown: true` only when full prose/diff is needed).
+   - Only if needed: `autobots_logs`, `autobots_diff`, `autobots_cancel`, `autobots_resume_job`, `autobots_eval`, `autobots_compare`.
 
-Use `automationjob_list_agents` or `automationjob_health` before submitting if unsure which agent or local model endpoint is ready.
+Use `autobots_list_agents` or `autobots_health` before submitting if unsure which agent or local model endpoint is ready.
 
 ## Agent Roster
 
@@ -76,7 +76,7 @@ Tasks can override `agent`, `provider`, `model`, `test_cmd`, `task_timeout_secs`
 
 ## Safety & Isolation Rules
 
-- **Clean repo, non-mutating HEAD**: `automationjob` creates `job/<job_name>` and linked worktrees `task/<job_name>/<task_name>` without switching your active `HEAD` or auto-committing.
+- **Clean repo, non-mutating HEAD**: `autobots` creates `job/<job_name>` and linked worktrees `task/<job_name>/<task_name>` without switching your active `HEAD` or auto-committing.
 - **Process hardening & redaction**: Tasks run inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), with isolated per-task `TEMP`/`TMP`, secret env vars stripped, elevated admin privileges dropped via a restricted token when launched elevated, and secrets redacted from logs, handoffs, and `config show`.
 - **Tightened audit bounds**: `allowed_roots` permits only the task worktree, its `<project_dir>\.git\worktrees\<wt>` metadata dir, task log dir, and isolated task temp dir (not the whole `project_dir`).
 - **Never merge `UNSECURE`**: Any edit outside `write_bounds`, out-of-scope path reference, or branch/`HEAD` change flags the task `UNSECURE` and exits non-zero. If `HEAD` changes, a `commit_diff` is captured in the handoff. No auto-reversion occurs; inspect before discarding.
@@ -91,8 +91,8 @@ Tasks can override `agent`, `provider`, `model`, `test_cmd`, `task_timeout_secs`
 
 ## Quick MCP Tool Index
 
-- Lean Front Door (`automationjob mcp --lean`): `delegate`, `result`, `apply`
-- Discovery: `automationjob_list_jobs`, `automationjob_list_agents`, `automationjob_health`, `automationjob_history`
-- Lifecycle: `automationjob_init_job`, `automationjob_validate_job`, `automationjob_run_job`, `automationjob_resume_job`, `automationjob_cancel`
-- Inspection: `automationjob_status`, `automationjob_get_handoff`, `automationjob_logs`, `automationjob_diff`
-- Improvement: `automationjob_eval`, `automationjob_compare`
+- Lean Front Door (`autobots mcp --lean`): `delegate`, `result`, `apply`
+- Discovery: `autobots_list_jobs`, `autobots_list_agents`, `autobots_health`, `autobots_history`
+- Lifecycle: `autobots_init_job`, `autobots_validate_job`, `autobots_run_job`, `autobots_resume_job`, `autobots_cancel`
+- Inspection: `autobots_status`, `autobots_get_handoff`, `autobots_logs`, `autobots_diff`
+- Improvement: `autobots_eval`, `autobots_compare`

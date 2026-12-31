@@ -846,7 +846,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-sess-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-sess-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         assert!(!has_session_files(&dir));
 
@@ -865,7 +865,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-stream-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-stream-{nanos}"));
         let log_path = dir.join("out.log");
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_cb = Arc::clone(&seen);
@@ -906,20 +906,20 @@ mod tests {
 
     #[test]
     fn sanitized_env_strips_secrets_and_isolates_temp() {
-        let prev = std::env::var_os("AUTOMATIONJOB_TEST_API_KEY");
-        std::env::set_var("AUTOMATIONJOB_TEST_API_KEY", "secret-val-123");
+        let prev = std::env::var_os("AUTOBOTS_TEST_API_KEY");
+        std::env::set_var("AUTOBOTS_TEST_API_KEY", "secret-val-123");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("automationjob-env-{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("autobots-env-{nanos}"));
         let map = build_sanitized_env(Some(&tmp));
         if let Some(p) = prev {
-            std::env::set_var("AUTOMATIONJOB_TEST_API_KEY", p);
+            std::env::set_var("AUTOBOTS_TEST_API_KEY", p);
         } else {
-            std::env::remove_var("AUTOMATIONJOB_TEST_API_KEY");
+            std::env::remove_var("AUTOBOTS_TEST_API_KEY");
         }
-        assert!(!map.contains_key("AUTOMATIONJOB_TEST_API_KEY"));
+        assert!(!map.contains_key("AUTOBOTS_TEST_API_KEY"));
         assert_eq!(
             map.get("TEMP").map(String::as_str),
             Some(tmp.to_string_lossy().as_ref())

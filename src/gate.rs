@@ -80,9 +80,9 @@ pub fn classify_protected_path(rel_path: &str, accept_test_files: &[String]) -> 
 
     let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
 
-    // Gate & automationjob config.
-    if norm.starts_with(".automationjob/")
-        || norm == ".automationjob"
+    // Gate & autobots config.
+    if norm.starts_with(".autobots/")
+        || norm == ".autobots"
         || norm.starts_with(".codegraph/")
         || norm == ".codegraph"
         || matches!(file_name, "gate.json" | "gate.toml" | "task_card.json")
@@ -192,7 +192,7 @@ pub fn stage_supplied_tests(
     let _ = git::commit_worktree_changes(
         git_exe,
         wt_dir,
-        "automationjob: stage supplied acceptance tests",
+        "autobots: stage supplied acceptance tests",
     )?;
     Ok(staged)
 }
@@ -1057,7 +1057,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-gate-{prefix}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-gate-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let git_exe = PathBuf::from("git");
         assert!(git::git_cmd(&git_exe, &dir, &["init", "-b", "main"]).unwrap().success);

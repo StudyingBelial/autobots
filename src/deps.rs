@@ -246,7 +246,7 @@ pub fn ensure_dependencies_ex(install_missing: bool, quiet: bool) -> Result<Tool
 
     if !missing.is_empty() {
         return Err(format!(
-            "Missing required dependencies: {}. Run `automationjob check-deps --install` or `automationjob setup`.",
+            "Missing required dependencies: {}. Run `autobots check-deps --install` or `autobots setup`.",
             missing.join(", ")
         ));
     }

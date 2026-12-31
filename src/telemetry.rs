@@ -599,7 +599,7 @@ not valid json
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-pv-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-pv-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(compute_prompt_version(&dir, &[]), "none");
 

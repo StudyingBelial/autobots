@@ -1,6 +1,6 @@
 # Creating & Validating Jobs
 
-Use this guide when breaking requirements into small, isolated, **named** tasks for low-context (64k-token) local `pi` agents on native Windows via `automationjob`.
+Use this guide when breaking requirements into small, isolated, **named** tasks for low-context (64k-token) local `pi` agents on native Windows via `autobots`.
 
 ## 1. Inspect Before Creating
 - Inspect the target repository (structure, module directories, build/test/lint commands, conventions, entry points) and any requirements or prior handoff/inspection files.
@@ -9,11 +9,11 @@ Use this guide when breaking requirements into small, isolated, **named** tasks 
   - Is a valid **top-level git repository root**
   - Has a **non-detached `HEAD`**
   - Has a **clean working tree**
-  - Satisfies `root_sandbox_dir` if configured in `%USERPROFILE%\.automationjob\config.json`
-- Run `automationjob_list_agents` or `automationjob_health` if unsure which agent or local model endpoint is ready.
+  - Satisfies `root_sandbox_dir` if configured in `%USERPROFILE%\.autobots\config.json`
+- Run `autobots_list_agents` or `autobots_health` if unsure which agent or local model endpoint is ready.
 
 ## 2. Preferred Path: Inline `spec` (MCP)
-Pass an inline `spec` directly to `automationjob_validate_job` and `automationjob_run_job` (or `automationjob_init_job` if you want to scaffold it on disk without running). No manual folder authoring is needed; do **not** generate `handoff.sh`, `handoff.ps1`, `execution_order.sh`, or `write_permission.txt`.
+Pass an inline `spec` directly to `autobots_validate_job` and `autobots_run_job` (or `autobots_init_job` if you want to scaffold it on disk without running). No manual folder authoring is needed; do **not** generate `handoff.sh`, `handoff.ps1`, `execution_order.sh`, or `write_permission.txt`.
 
 ```json
 {
@@ -82,14 +82,14 @@ Pass an inline `spec` directly to `automationjob_validate_job` and `automationjo
 When authoring on disk instead of inline `spec`, create `<job_dir>/job.json` (using `execution_order` instead of `tasks`) plus `<job_dir>/<task_name>/instructions.txt`. Every subdirectory containing `instructions.txt` must appear in `execution_order` (unreferenced folders fail validation).
 
 CLI equivalents:
-- `automationjob init --spec -` (or `--spec <file>`)
-- `automationjob validate --spec -` (or `--job <name_or_path>`)
-- `automationjob run --spec - --detach --json` (or `--job <name_or_path>`)
+- `autobots init --spec -` (or `--spec <file>`)
+- `autobots validate --spec -` (or `--job <name_or_path>`)
+- `autobots run --spec - --detach --json` (or `--job <name_or_path>`)
 
 ## 3. Execution, Isolation & Prompt Rules
-- **Git branching**: `automationjob` never switches your active `HEAD` and never auto-commits. It creates `job/<job_name>` from `base_branch`, then creates a linked `git worktree` + branch `task/<job_name>/<task_name>` per task.
+- **Git branching**: `autobots` never switches your active `HEAD` and never auto-commits. It creates `job/<job_name>` from `base_branch`, then creates a linked `git worktree` + branch `task/<job_name>/<task_name>` per task.
 - **Windows sandboxing & `UNSECURE` audit**:
-  - Process containment uses a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), isolated per-task `TEMP`/`TMP`/`TMPDIR`, stripped secret environment variables, and a restricted non-admin token when `automationjob` is run elevated.
+  - Process containment uses a Win32 Job Object (`KILL_ON_JOB_CLOSE`, `DIE_ON_UNHANDLED_EXCEPTION`, active-process cap), isolated per-task `TEMP`/`TMP`/`TMPDIR`, stripped secret environment variables, and a restricted non-admin token when `autobots` is run elevated.
   - `allowed_roots` includes only the task worktree, `<project_dir>\.git\worktrees\<wt>`, task log dir, and isolated task temp dir (not the full `project_dir`).
   - Any edit outside `write_bounds`, out-of-scope path reference, or branch/`HEAD` change flags `UNSECURE` (and captures a `commit_diff` if `HEAD` changed). No auto-reversion occurs; never merge `UNSECURE` branches.
   - Secrets (configured `model_api_key` and common token/key/bearer patterns) are redacted before writing logs and handoffs.
@@ -110,4 +110,4 @@ CLI equivalents:
 1. **Job ID & target**: `job_id`, `status_path`, `project_dir`, `base_branch` -> `job_branch`.
 2. **Execution plan**: ordered tasks with `agent`, `write_bounds`, optional `depends_on`, retries, and `setup_cmd`/`test_cmd`.
 3. **Pre-run checks**: validation result (clean repo, root, branch, `root_sandbox_dir`).
-4. **End turn**: do not poll; inform the user you will inspect with `automationjob_status` / `automationjob_get_handoff` on follow-up or wake.
+4. **End turn**: do not poll; inform the user you will inspect with `autobots_status` / `autobots_get_handoff` on follow-up or wake.

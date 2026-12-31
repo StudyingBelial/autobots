@@ -361,7 +361,7 @@ pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
         compact.run_number,
         Path::new(&state.log_dir),
     );
-    let merge_msg = format!("automationjob: apply {}", compact.job_id);
+    let merge_msg = format!("autobots: apply {}", compact.job_id);
     let out = git::apply_branch_safely(
         &git_exe,
         Path::new(&summary.project_dir),
@@ -389,7 +389,7 @@ mod tests {
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "automationjob_delegate_test_{label}_{}_{}",
+            "autobots_delegate_test_{label}_{}_{}",
             std::process::id(),
             chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
         ));

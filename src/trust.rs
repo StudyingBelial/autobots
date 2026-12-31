@@ -274,7 +274,7 @@ mod tests {
 
     fn temp_ledger_path(label: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "automationjob_trust_test_{label}_{}_{}",
+            "autobots_trust_test_{label}_{}_{}",
             std::process::id(),
             Local::now().timestamp_nanos_opt().unwrap_or(0)
         ));

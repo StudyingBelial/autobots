@@ -1,6 +1,6 @@
 # Delegation Baseline Notes (v0.5.1)
 
-Prepared for roadmap Step 0.1 by reading the actual Rust source at commit `f64924d` (`automationjob` v0.5.1).
+Prepared for roadmap Step 0.1 by reading the actual Rust source at commit `f64924d` (`autobots` v0.5.1).
 
 ## 1. How Tasks Run
 
@@ -8,7 +8,7 @@ Prepared for roadmap Step 0.1 by reading the actual Rust source at commit `f6492
   - Loads config, syncs Pi `models.json`, resolves the job directory and parses `job.json` (`job::load_job`), and resolves default/per-task agents (`resolve_task_agents`).
   - Runs `git::verify_clean_repo` (`src/git.rs`): requires a top-level git repository root, non-detached `HEAD`, and a clean working tree.
   - Resolves `base_branch` and `handoff_dir`, probes/starts the local model server (`ensure_model_ready`), allocates `<logs_dir>/YYYY/MM/DD/<job_name>/<run_number>/`, and creates `job/<job_name>` (or `job/<job_name>-run-<N>`) from `base_branch` **without** switching `HEAD`.
-  - In detached mode (`detach_run` / `detach_resume`), the parent allocates the run directory, writes `status.json` with `state: "queued"`, spawns a detached child (`automationjob run ... --worker-run-dir ... --worker-run-number ...`), writes the child `pid`, and returns `JobState` immediately.
+  - In detached mode (`detach_run` / `detach_resume`), the parent allocates the run directory, writes `status.json` with `state: "queued"`, spawns a detached child (`autobots run ... --worker-run-dir ... --worker-run-number ...`), writes the child `pid`, and returns `JobState` immediately.
 - **Setup stage (`src/runner.rs`, `execute_job`)**:
   - If `setup_cmd` is configured, runs it via `sandbox::run_powershell_cmd` with `cwd = project_dir` and temp dir `<run_log_dir>/stages/setup/tmp`.
   - If `setup_cmd` fails, no tasks execute and overall status is `SETUP_FAILED` (exit `4`).
@@ -72,8 +72,8 @@ All commit/merge logic lives in `git::finalize_task_dependency` (`src/git.rs`), 
 | `eligible`, `DependencyMode::Separate`, `has_dependents` | **Yes** (`git add -A && git commit`) | **No** (dependents branch from `task_branch`) |
 | `eligible`, `DependencyMode::DependentAutoMerge` | **Yes** (`git add -A && git commit`) | **Yes** (`git merge --no-ff --no-edit` in temporary `<worktrees_root>/_merge` worktree; aborts cleanly on conflict) |
 
-- If git identity (`user.name` / `user.email`) is unset, commits/merges fall back to `automationjob <automationjob@local>`.
-- `project_dir`'s active `HEAD` and `base_branch` are **never** switched, committed to, or merged into by `automationjob`.
+- If git identity (`user.name` / `user.email`) is unset, commits/merges fall back to `autobots <autobots@local>`.
+- `project_dir`'s active `HEAD` and `base_branch` are **never** switched, committed to, or merged into by `autobots`.
 
 ## 4. Whether `test_cmd` Runs Inside the Sandbox
 

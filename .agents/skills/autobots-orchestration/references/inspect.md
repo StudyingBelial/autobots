@@ -1,6 +1,6 @@
 # Post-Run Quality Sweep & Agent Improvement
 
-Use this guide when auditing outputs produced by unattended, small-context (64k) local `pi` agents (`cinis`, `argus`, `sisyphus`) run on native Windows via `automationjob`. Treat quality skeptically until verified: process hardening and post-hoc auditing do not replace code review.
+Use this guide when auditing outputs produced by unattended, small-context (64k) local `pi` agents (`cinis`, `argus`, `sisyphus`) run on native Windows via `autobots`. Treat quality skeptically until verified: process hardening and post-hoc auditing do not replace code review.
 
 ## 1. Execution Model Primer
 - Jobs run via inline `spec` or `<job_dir>/job.json` + `<task_name>/instructions.txt`.
@@ -15,9 +15,9 @@ Use this guide when auditing outputs produced by unattended, small-context (64k)
 
 ## 2. Sweep Everything Before Judging
 - Read the job definition (`job.json` + every `<task_name>\instructions.txt`, or the submitted inline `spec`).
-- Read the handoff via `automationjob_get_handoff` (with `include_markdown: true` if needed) and inspect logs via `automationjob_logs`.
-- Inspect `git status` and diffs via `automationjob_diff` (for each task and/or `job/<job_name>`). Read modified files end to end when auditing logic.
-- When tracking trends across runs or tuning `AGENTS.md` / skills / models, call `automationjob_eval` and `automationjob_compare` to ground decisions in pass-rate, retry, security, token, tool-call, turn, and duration metrics.
+- Read the handoff via `autobots_get_handoff` (with `include_markdown: true` if needed) and inspect logs via `autobots_logs`.
+- Inspect `git status` and diffs via `autobots_diff` (for each task and/or `job/<job_name>`). Read modified files end to end when auditing logic.
+- When tracking trends across runs or tuning `AGENTS.md` / skills / models, call `autobots_eval` and `autobots_compare` to ground decisions in pass-rate, retry, security, token, tool-call, turn, and duration metrics.
 - Run relevant tests/linters where safe.
 - **Do not edit module source code** during the sweep. Ask before applying fixes.
 

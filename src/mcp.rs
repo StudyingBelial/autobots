@@ -17,15 +17,15 @@ use std::path::{Path, PathBuf};
 fn tool_definitions() -> Value {
     json!([
         {
-            "name": "automationjob_list_jobs",
-            "description": "List jobs configured in automationjob's jobs directory.",
+            "name": "autobots_list_jobs",
+            "description": "List jobs configured in autobots's jobs directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
         },
         {
-            "name": "automationjob_list_agents",
+            "name": "autobots_list_agents",
             "description": "List available Pi agents across base and extra agent directories.",
             "inputSchema": {
                 "type": "object",
@@ -33,7 +33,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_health",
+            "name": "autobots_health",
             "description": "Check whether the configured local model server endpoint is reachable.",
             "inputSchema": {
                 "type": "object",
@@ -41,7 +41,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_init_job",
+            "name": "autobots_init_job",
             "description": "Scaffold a job folder and instructions from an inline job spec without manual folder authoring.",
             "inputSchema": {
                 "type": "object",
@@ -57,7 +57,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_validate_job",
+            "name": "autobots_validate_job",
             "description": "Pre-flight validate an existing job or inline job spec (manifest, git state, base branch, bounds, agent resolution, dependencies) without running Pi.",
             "inputSchema": {
                 "type": "object",
@@ -71,8 +71,8 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_run_job",
-            "description": "Submit a job by name/path or inline spec. Defaults to detach=true for cold orchestration, returning immediately with job_id and status_path. Completion callbacks receive AUTOMATIONJOB_* env vars.",
+            "name": "autobots_run_job",
+            "description": "Submit a job by name/path or inline spec. Defaults to detach=true for cold orchestration, returning immediately with job_id and status_path. Completion callbacks receive AUTOBOTS_* env vars.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -94,7 +94,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_resume_job",
+            "name": "autobots_resume_job",
             "description": "Resume a previous run, reusing cleanly passed tasks and re-running failed/blocked ones. Defaults to detach=true.",
             "inputSchema": {
                 "type": "object",
@@ -116,7 +116,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_status",
+            "name": "autobots_status",
             "description": "Check live or finished job status by job_id/job_name/log_dir, or list all jobs when target is omitted.",
             "inputSchema": {
                 "type": "object",
@@ -128,7 +128,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_cancel",
+            "name": "autobots_cancel",
             "description": "Cancel a queued or running detached job and terminate its process tree.",
             "inputSchema": {
                 "type": "object",
@@ -140,7 +140,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_logs",
+            "name": "autobots_logs",
             "description": "Read or tail worker, setup, or task logs (events.jsonl, stderr.log, test stdout/stderr) for a job run.",
             "inputSchema": {
                 "type": "object",
@@ -155,7 +155,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_diff",
+            "name": "autobots_diff",
             "description": "Inspect git diff --stat and patch for a job branch or individual task branch/worktree.",
             "inputSchema": {
                 "type": "object",
@@ -170,7 +170,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_get_handoff",
+            "name": "autobots_get_handoff",
             "description": "Fetch the compact machine-readable handoff JSON (and optionally markdown handoff) for a finished run.",
             "inputSchema": {
                 "type": "object",
@@ -231,7 +231,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_history",
+            "name": "autobots_history",
             "description": "List recent runs or inspect a single run summary.",
             "inputSchema": {
                 "type": "object",
@@ -241,7 +241,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_eval",
+            "name": "autobots_eval",
             "description": "Compute pass-rate, retry, security, token, tool-call, turn, and duration metrics grouped by agent, model, and prompt version.",
             "inputSchema": {
                 "type": "object",
@@ -258,7 +258,7 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "automationjob_compare",
+            "name": "autobots_compare",
             "description": "Compare two runs (by job_id, job:run, #index, or summary.json path) or two agent/model/prompt cohorts with metric deltas.",
             "inputSchema": {
                 "type": "object",
@@ -312,11 +312,11 @@ fn call_tool(
     let cfg = load_config(&cfg_path)?;
 
     match name {
-        "automationjob_list_jobs" => {
+        "autobots_list_jobs" => {
             let jobs = job::list_jobs(Path::new(&cfg.jobs_dir));
             Ok(json!({ "jobs_dir": cfg.jobs_dir, "jobs": jobs }))
         }
-        "automationjob_list_agents" => {
+        "autobots_list_agents" => {
             let list = agents::list_agents_multi(Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
             let items: Vec<Value> = list
                 .iter()
@@ -333,8 +333,8 @@ fn call_tool(
                 .collect();
             Ok(json!({ "agents_dir": cfg.agents_dir, "agents": items }))
         }
-        "automationjob_health" => Ok(runner::check_model_health_json(&cfg)),
-        "automationjob_init_job" => {
+        "autobots_health" => Ok(runner::check_model_health_json(&cfg)),
+        "autobots_init_job" => {
             let spec_val = args
                 .get("spec")
                 .ok_or_else(|| "Missing required argument 'spec'.".to_string())?;
@@ -344,7 +344,7 @@ fn call_tool(
             let init = orchestrate::materialize_spec(&cfg, &spec, name_ov, None, force, false)?;
             serde_json::to_value(&init).map_err(|e| e.to_string())
         }
-        "automationjob_validate_job" => {
+        "autobots_validate_job" => {
             let spec = match args.get("spec") {
                 Some(v) if !v.is_null() => Some(parse_inline_spec(v)?),
                 _ => None,
@@ -359,7 +359,7 @@ fn call_tool(
             );
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
-        "automationjob_run_job" => {
+        "autobots_run_job" => {
             let materialized_job_dir = if let Some(spec_val) = args.get("spec").filter(|v| !v.is_null()) {
                 let spec = parse_inline_spec(spec_val)?;
                 let init = orchestrate::materialize_spec(&cfg, &spec, None, None, false, true)?;
@@ -405,7 +405,7 @@ fn call_tool(
                 serde_json::to_value(&summary).map_err(|e| e.to_string())
             }
         }
-        "automationjob_resume_job" => {
+        "autobots_resume_job" => {
             let parsed_stop_on = match opt_str(args, "stop_on") {
                 Some(raw) => Some(parse_stop_conditions(raw)?),
                 None => None,
@@ -439,7 +439,7 @@ fn call_tool(
                 serde_json::to_value(&summary).map_err(|e| e.to_string())
             }
         }
-        "automationjob_status" => {
+        "autobots_status" => {
             let logs_root = Path::new(&cfg.logs_dir);
             if let Some(target) = opt_str(args, "target") {
                 let state = orchestrate::resolve_job_state(logs_root, target, opt_u32(args, "run"))?;
@@ -453,7 +453,7 @@ fn call_tool(
                 Ok(json!({ "jobs": states }))
             }
         }
-        "automationjob_cancel" => {
+        "autobots_cancel" => {
             let target = opt_str(args, "target")
                 .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
             let state = orchestrate::cancel_job(
@@ -463,7 +463,7 @@ fn call_tool(
             )?;
             serde_json::to_value(&state).map_err(|e| e.to_string())
         }
-        "automationjob_logs" => {
+        "autobots_logs" => {
             let target = opt_str(args, "target")
                 .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
             let tail = opt_u32(args, "tail").unwrap_or(200) as usize;
@@ -477,7 +477,7 @@ fn call_tool(
             )?;
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
-        "automationjob_diff" => {
+        "autobots_diff" => {
             let target = opt_str(args, "target")
                 .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
             let stat_only = opt_bool(args, "stat").unwrap_or(false);
@@ -493,7 +493,7 @@ fn call_tool(
             )?;
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
-        "automationjob_get_handoff" => {
+        "autobots_get_handoff" => {
             let target = opt_str(args, "target")
                 .ok_or_else(|| "Missing required argument 'target'.".to_string())?;
             let state = orchestrate::resolve_job_state(
@@ -512,13 +512,13 @@ fn call_tool(
             }
             Ok(out)
         }
-        "automationjob_history" => {
+        "autobots_history" => {
             let limit = opt_u32(args, "limit").unwrap_or(20) as usize;
             let mut runs = history::collect_runs(Path::new(&cfg.logs_dir));
             runs.truncate(limit);
             Ok(json!({ "runs": runs }))
         }
-        "automationjob_eval" => {
+        "autobots_eval" => {
             let group_by = eval::GroupBy::parse(opt_str(args, "group_by").unwrap_or("all"))?;
             let filter = eval::EvalFilter {
                 job: opt_str(args, "job").map(str::to_string),
@@ -534,7 +534,7 @@ fn call_tool(
             let report = eval::compute_eval_report(&runs, &filter);
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
-        "automationjob_compare" => {
+        "autobots_compare" => {
             let runs = history::collect_runs(Path::new(&cfg.logs_dir));
             let include_reused = opt_bool(args, "include_reused").unwrap_or(false);
             let job = opt_str(args, "job").map(str::to_string);
@@ -680,7 +680,7 @@ pub fn handle_jsonrpc_message_mode(
             let instructions = if lean {
                 "Lean delegation mode. Tools: delegate(card, project_dir), result(job_id), apply(job_id). Never poll in a loop; never repair a returned diff; redo returned work directly."
             } else {
-                "Cold-orchestrate isolated local Pi jobs without polling. Loop: automationjob_validate_job -> automationjob_run_job(detach=true) -> end turn -> automationjob_status / automationjob_get_handoff on wake. Never merge UNSECURE branches. See skill `automationjob-orchestration` for full spec, handoff, and inspection workflows."
+                "Cold-orchestrate isolated local Pi jobs without polling. Loop: autobots_validate_job -> autobots_run_job(detach=true) -> end turn -> autobots_status / autobots_get_handoff on wake. Never merge UNSECURE branches. See skill `autobots-orchestration` for full spec, handoff, and inspection workflows."
             };
             Some(json!({
                 "jsonrpc": "2.0",
@@ -689,7 +689,7 @@ pub fn handle_jsonrpc_message_mode(
                     "protocolVersion": protocol,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "automationjob",
+                        "name": "autobots",
                         "version": env!("CARGO_PKG_VERSION")
                     },
                     "instructions": instructions
@@ -798,11 +798,11 @@ mod tests {
         .unwrap();
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["serverInfo"]["name"], "automationjob");
+        assert_eq!(init["result"]["serverInfo"]["name"], "autobots");
         assert!(init["result"]["instructions"]
             .as_str()
             .unwrap_or("")
-            .contains("automationjob-orchestration"));
+            .contains("autobots-orchestration"));
 
         let notif = handle_jsonrpc_message(
             None,
@@ -816,16 +816,16 @@ mod tests {
         )
         .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert!(list.iter().any(|t| t["name"] == "automationjob_run_job"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_status"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_cancel"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_logs"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_diff"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_get_handoff"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_validate_job"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_init_job"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_eval"));
-        assert!(list.iter().any(|t| t["name"] == "automationjob_compare"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_run_job"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_status"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_cancel"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_logs"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_diff"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_get_handoff"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_validate_job"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_init_job"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_eval"));
+        assert!(list.iter().any(|t| t["name"] == "autobots_compare"));
         assert!(list.iter().any(|t| t["name"] == "delegate"));
         assert!(list.iter().any(|t| t["name"] == "result"));
         assert!(list.iter().any(|t| t["name"] == "apply"));
@@ -856,7 +856,7 @@ mod tests {
 
         let blocked = handle_jsonrpc_message_mode(
             None,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"automationjob_list_jobs","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"autobots_list_jobs","arguments":{}}}"#,
             true,
         )
         .unwrap();

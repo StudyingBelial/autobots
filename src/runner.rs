@@ -959,11 +959,11 @@ fn ensure_model_ready(cfg: &Config, skip: bool, quiet: bool) -> Result<String, S
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     let loader_str = loader_path.to_string_lossy().to_string();
-    let ps_cmd = "Start-Process -FilePath 'cmd.exe' -ArgumentList @('/k','call',('\"' + $env:AUTOMATIONJOB_MODEL_LOADER + '\"')) -WorkingDirectory $env:AUTOMATIONJOB_MODEL_WORKDIR";
+    let ps_cmd = "Start-Process -FilePath 'cmd.exe' -ArgumentList @('/k','call',('\"' + $env:AUTOBOTS_MODEL_LOADER + '\"')) -WorkingDirectory $env:AUTOBOTS_MODEL_WORKDIR";
     let launched = Command::new("powershell.exe")
         .args(["-NoProfile", "-Command", ps_cmd])
-        .env("AUTOMATIONJOB_MODEL_LOADER", &loader_str)
-        .env("AUTOMATIONJOB_MODEL_WORKDIR", &work_dir)
+        .env("AUTOBOTS_MODEL_LOADER", &loader_str)
+        .env("AUTOBOTS_MODEL_WORKDIR", &work_dir)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -2584,7 +2584,7 @@ fn execute_job(ctx: ExecutionContext<'_>) -> Result<RunSummary, String> {
             // Step 2.4: commit PASSED delegated results to the task branch so `apply` can merge them.
             if is_delegated && last_eligible && merge_note.is_none() {
                 let commit_msg = format!(
-                    "automationjob: {}/{} (run-{run_number})",
+                    "autobots: {}/{} (run-{run_number})",
                     loaded.name, task.name
                 );
                 match git::commit_worktree_changes(&tc.git, &wt_dir, &commit_msg) {

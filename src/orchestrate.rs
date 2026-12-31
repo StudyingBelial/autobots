@@ -1491,15 +1491,15 @@ pub fn execute_callbacks(
     if let Some(ref cmd_str) = cb.on_complete_cmd {
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_str])
-            .env("AUTOMATIONJOB_JOB_ID", job_id)
-            .env("AUTOMATIONJOB_JOB_NAME", job_name)
-            .env("AUTOMATIONJOB_RUN_NUMBER", run_number.to_string())
-            .env("AUTOMATIONJOB_STATUS", overall_status)
-            .env("AUTOMATIONJOB_EXIT_CODE", exit_code.to_string())
-            .env("AUTOMATIONJOB_HANDOFF_PATH", handoff_path)
-            .env("AUTOMATIONJOB_COMPACT_HANDOFF_PATH", compact_handoff_path)
-            .env("AUTOMATIONJOB_SUMMARY_PATH", summary_path)
-            .env("AUTOMATIONJOB_LOG_DIR", log_dir)
+            .env("AUTOBOTS_JOB_ID", job_id)
+            .env("AUTOBOTS_JOB_NAME", job_name)
+            .env("AUTOBOTS_RUN_NUMBER", run_number.to_string())
+            .env("AUTOBOTS_STATUS", overall_status)
+            .env("AUTOBOTS_EXIT_CODE", exit_code.to_string())
+            .env("AUTOBOTS_HANDOFF_PATH", handoff_path)
+            .env("AUTOBOTS_COMPACT_HANDOFF_PATH", compact_handoff_path)
+            .env("AUTOBOTS_SUMMARY_PATH", summary_path)
+            .env("AUTOBOTS_LOG_DIR", log_dir)
             .stdin(Stdio::null())
             .output();
         results.push(match status {
@@ -1528,15 +1528,15 @@ pub fn execute_callbacks(
     }
 
     if cb.notify {
-        let title = format!("automationjob: {job_name} (run-{run_number})");
+        let title = format!("autobots: {job_name} (run-{run_number})");
         let body = format!("Status: {overall_status} (exit {exit_code})");
         let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $n = New-Object System.Windows.Forms.NotifyIcon
 $n.Icon = [System.Drawing.SystemIcons]::Information
-$n.BalloonTipTitle = $env:AUTOMATIONJOB_NOTIFY_TITLE
-$n.BalloonTipText = $env:AUTOMATIONJOB_NOTIFY_BODY
+$n.BalloonTipTitle = $env:AUTOBOTS_NOTIFY_TITLE
+$n.BalloonTipText = $env:AUTOBOTS_NOTIFY_BODY
 $n.Visible = $true
 $n.ShowBalloonTip(5000)
 Start-Sleep -Milliseconds 1500
@@ -1544,8 +1544,8 @@ $n.Dispose()
 "#;
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps])
-            .env("AUTOMATIONJOB_NOTIFY_TITLE", &title)
-            .env("AUTOMATIONJOB_NOTIFY_BODY", &body)
+            .env("AUTOBOTS_NOTIFY_TITLE", &title)
+            .env("AUTOBOTS_NOTIFY_BODY", &body)
             .stdin(Stdio::null())
             .output();
         results.push(match out {
@@ -2099,7 +2099,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-orch-{label}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-orch-{label}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -187,9 +187,9 @@ pub fn commit_worktree_changes(
             wt_dir,
             &[
                 "-c",
-                "user.name=automationjob",
+                "user.name=autobots",
                 "-c",
-                "user.email=automationjob@local",
+                "user.email=autobots@local",
                 "commit",
                 "-m",
                 message,
@@ -283,9 +283,9 @@ pub fn merge_branch_into_job(
             &merge_wt,
             &[
                 "-c",
-                "user.name=automationjob",
+                "user.name=autobots",
                 "-c",
-                "user.email=automationjob@local",
+                "user.email=autobots@local",
                 "merge",
                 "--no-ff",
                 "--no-edit",
@@ -419,9 +419,9 @@ pub fn apply_branch_safely(
                 project_dir,
                 &[
                     "-c",
-                    "user.name=automationjob",
+                    "user.name=autobots",
                     "-c",
-                    "user.email=automationjob@local",
+                    "user.email=autobots@local",
                     "merge",
                     "--no-ff",
                     "--no-edit",
@@ -523,7 +523,7 @@ pub fn finalize_task_dependency(
         });
     }
 
-    let commit_msg = format!("automationjob: {job_name}/{task_name} (run-{run_number})");
+    let commit_msg = format!("autobots: {job_name}/{task_name} (run-{run_number})");
     let committed = match commit_worktree_changes(git_exe, wt_dir, &commit_msg) {
         Ok(c) => c,
         Err(e) => {
@@ -537,7 +537,7 @@ pub fn finalize_task_dependency(
     };
 
     if should_merge_into_job {
-        let merge_msg = format!("automationjob: merge {task_name} into {job_branch} (run-{run_number})");
+        let merge_msg = format!("autobots: merge {task_name} into {job_branch} (run-{run_number})");
         let mut outcome = merge_branch_into_job(
             git_exe,
             project_dir,
@@ -681,7 +681,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-{prefix}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-{prefix}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

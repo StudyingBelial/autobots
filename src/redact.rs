@@ -21,7 +21,7 @@ pub fn is_secret_env_name(name: &str) -> bool {
     if upper.is_empty() || SAFE_ENV_NAMES.contains(&upper.as_str()) {
         return false;
     }
-    if upper.starts_with("AUTOMATIONJOB_") {
+    if upper.starts_with("AUTOBOTS_") {
         return upper.contains("SECRET")
             || upper.contains("TOKEN")
             || upper.contains("KEY")
@@ -326,7 +326,7 @@ mod tests {
         assert!(!is_secret_env_name("USERPROFILE"));
         assert!(!is_secret_env_name("CARGO_HOME"));
         assert!(!is_secret_env_name("TEMP"));
-        assert!(!is_secret_env_name("AUTOMATIONJOB_JOB_ID"));
+        assert!(!is_secret_env_name("AUTOBOTS_JOB_ID"));
     }
 
     #[test]

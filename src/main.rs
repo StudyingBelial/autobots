@@ -29,7 +29,7 @@ use std::process::ExitCode;
 // --- cli ---
 
 #[derive(Parser)]
-#[command(name = "automationjob", version, about = "Native Windows job orchestrator for Pi agents")]
+#[command(name = "autobots", version, about = "Native Windows job orchestrator for Pi agents")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -773,7 +773,7 @@ fn emit_state_result(result: Result<orchestrate::JobState, String>, json: bool) 
                 }
                 println!("Status file: {}", state.status_path);
                 println!("Logs:        {}", state.log_dir);
-                println!("Check with:  automationjob status {}", state.job_id);
+                println!("Check with:  autobots status {}", state.job_id);
             }
             ExitCode::SUCCESS
         }

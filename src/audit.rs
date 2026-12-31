@@ -336,7 +336,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("automationjob-audit-{label}-{nanos}.jsonl"));
+        let path = std::env::temp_dir().join(format!("autobots-audit-{label}-{nanos}.jsonl"));
         std::fs::write(&path, content).unwrap();
         path
     }

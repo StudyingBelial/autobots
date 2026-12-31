@@ -383,7 +383,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("automationjob-job-{nanos}"));
+        let base = std::env::temp_dir().join(format!("autobots-job-{nanos}"));
         let project = base.join("project");
         let job_dir = base.join("demo-job");
         fs::create_dir_all(&project).unwrap();

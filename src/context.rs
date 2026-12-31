@@ -628,7 +628,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("automationjob-context-{label}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("autobots-context-{label}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
