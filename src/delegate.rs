@@ -162,6 +162,7 @@ pub struct DelegateRequest<'a> {
     pub branch: Option<&'a str>,
     pub detach: bool,
     pub wait_secs: Option<u64>,
+    pub override_history: bool,
     pub on_complete: Option<&'a str>,
     pub sentinel: Option<&'a str>,
     pub webhook: Option<&'a str>,
@@ -218,6 +219,16 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
     if let policy::Eligibility::Refused(reason) =
         policy::check_eligibility(&card, &policy::PolicyConfig::default())
     {
+        return Ok(refused_json(cfg, req.card_value, reason));
+    }
+
+    let ledger_entries = crate::trust::load_entries(&crate::trust::ledger_path(cfg)).unwrap_or_default();
+    if let policy::Eligibility::Refused(reason) = policy::check_history_eligibility(
+        &card.task_type,
+        &ledger_entries,
+        &policy::PolicyConfig::default().history,
+        req.override_history,
+    ) {
         return Ok(refused_json(cfg, req.card_value, reason));
     }
 
@@ -942,6 +953,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -970,6 +982,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -999,6 +1012,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -1030,6 +1044,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -1058,6 +1073,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -1089,6 +1105,7 @@ mod tests {
                 branch: None,
                 detach: true,
                 wait_secs: None,
+                override_history: false,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,

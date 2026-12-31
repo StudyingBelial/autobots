@@ -1,14 +1,53 @@
 use crate::task_card::TaskCard;
+use crate::trust::{FeedbackVerdict, LedgerEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 // --- configurable delegation eligibility policy ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPolicyConfig {
+    #[serde(default = "default_history_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_history_min_sample")]
+    pub min_sample: usize,
+    #[serde(default = "default_history_max_failure_pct")]
+    pub max_failure_pct: u8,
+    #[serde(default = "default_history_window")]
+    pub window: usize,
+}
+
+fn default_history_enabled() -> bool {
+    true
+}
+fn default_history_min_sample() -> usize {
+    5
+}
+fn default_history_max_failure_pct() -> u8 {
+    70
+}
+fn default_history_window() -> usize {
+    20
+}
+
+impl Default for HistoryPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_history_enabled(),
+            min_sample: default_history_min_sample(),
+            max_failure_pct: default_history_max_failure_pct(),
+            window: default_history_window(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub allowed_types: Vec<String>,
     pub max_files: usize,
     pub risk_patterns: Vec<String>,
+    #[serde(default)]
+    pub history: HistoryPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -28,6 +67,7 @@ impl Default for PolicyConfig {
                 "sandbox".to_string(),
                 "audit".to_string(),
             ],
+            history: HistoryPolicyConfig::default(),
         }
     }
 }
@@ -141,6 +181,74 @@ pub fn check_eligibility(card: &TaskCard, policy: &PolicyConfig) -> Eligibility 
     Eligibility::Eligible
 }
 
+/// Decline task types that keep failing in recent history once `min_sample` is reached,
+/// unless `override_history` is explicitly set.
+pub fn check_history_eligibility(
+    task_type: &str,
+    entries: &[LedgerEntry],
+    cfg: &HistoryPolicyConfig,
+    override_history: bool,
+) -> Eligibility {
+    if !cfg.enabled || override_history {
+        return Eligibility::Eligible;
+    }
+    let target = task_type.trim();
+    if target.is_empty() {
+        return Eligibility::Eligible;
+    }
+
+    // Track any negative post-hoc feedback (rejected / fixed_later) per job_id.
+    let mut bad_jobs: BTreeSet<String> = BTreeSet::new();
+    let mut good_jobs: HashMap<String, bool> = HashMap::new();
+    for entry in entries {
+        if let LedgerEntry::Feedback(fb) = entry {
+            if fb.task_type.trim().eq_ignore_ascii_case(target) {
+                let key = fb.job_id.trim().to_ascii_lowercase();
+                match fb.verdict {
+                    FeedbackVerdict::Rejected | FeedbackVerdict::FixedLater => {
+                        bad_jobs.insert(key);
+                    }
+                    FeedbackVerdict::Accepted => {
+                        good_jobs.entry(key).or_insert(true);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut recent: Vec<bool> = Vec::new();
+    for entry in entries {
+        if let LedgerEntry::Run(r) = entry {
+            if r.task_type.trim().eq_ignore_ascii_case(target) {
+                let jid = r.job_id.trim().to_ascii_lowercase();
+                let failed = !r.outcome.eq_ignore_ascii_case("PASSED") || bad_jobs.contains(&jid);
+                recent.push(failed);
+            }
+        }
+    }
+
+    let window = cfg.window.max(1);
+    let slice = if recent.len() > window {
+        &recent[recent.len() - window..]
+    } else {
+        &recent[..]
+    };
+
+    let sample = slice.len();
+    if sample < cfg.min_sample {
+        return Eligibility::Eligible;
+    }
+    let failures = slice.iter().filter(|f| **f).count();
+    let fail_pct = (failures * 100) / sample;
+    if fail_pct >= cfg.max_failure_pct as usize {
+        return Eligibility::Refused(single_line(format!(
+            "refused: task_type '{target}' failed {failures}/{sample} recent runs ({fail_pct}% >= {}% threshold); pass override_history=true to force",
+            cfg.max_failure_pct
+        )));
+    }
+    Eligibility::Eligible
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +359,92 @@ mod tests {
         let mut safe = base_card("lint_fix");
         safe.write_bounds = vec!["src/author.rs".to_string()];
         assert_eq!(check_eligibility(&safe, &policy), Eligibility::Eligible);
+    }
+
+    #[test]
+    fn history_eligibility_respects_min_sample_reason_and_override() {
+        use crate::trust::{FeedbackLedgerEntry, RunLedgerEntry};
+        let cfg = HistoryPolicyConfig {
+            enabled: true,
+            min_sample: 4,
+            max_failure_pct: 75,
+            window: 10,
+        };
+        let mk_run = |id: &str, t: &str, outcome: &str| {
+            LedgerEntry::Run(RunLedgerEntry {
+                timestamp: "2026-12-31 00:00:00".to_string(),
+                job_id: id.to_string(),
+                task_name: "task".to_string(),
+                task_type: t.to_string(),
+                model: "local".to_string(),
+                outcome: outcome.to_string(),
+                retries: 0,
+                worker_tokens: 10,
+                receipt_size: 20,
+                risk_flag: false,
+                review_level: "full".to_string(),
+            })
+        };
+
+        // Below min_sample (3 < 4): still eligible even with 100% failures.
+        let small = vec![
+            mk_run("j1", "lint_fix", "RETURNED"),
+            mk_run("j2", "lint_fix", "RETURNED"),
+            mk_run("j3", "lint_fix", "RETURNED"),
+        ];
+        assert!(check_history_eligibility("lint_fix", &small, &cfg, false).is_eligible());
+
+        // At min_sample with 3/4 failed (75% >= 75%): refused with reason.
+        let mut bad = small;
+        bad.push(mk_run("j4", "lint_fix", "PASSED"));
+        let res = check_history_eligibility("lint_fix", &bad, &cfg, false);
+        assert_refused_one_line(&res, "3/4 recent runs (75% >= 75% threshold)");
+        assert_refused_one_line(&res, "override_history=true");
+
+        // Override allows it through.
+        assert!(check_history_eligibility("lint_fix", &bad, &cfg, true).is_eligible());
+
+        // Per-task-type isolation.
+        assert!(check_history_eligibility("boilerplate", &bad, &cfg, false).is_eligible());
+
+        // Rejected feedback flips a PASSED run to failure.
+        let mut flipped = vec![
+            mk_run("p1", "pattern_edit", "PASSED"),
+            mk_run("p2", "pattern_edit", "PASSED"),
+            mk_run("p3", "pattern_edit", "PASSED"),
+            mk_run("p4", "pattern_edit", "PASSED"),
+            LedgerEntry::Feedback(FeedbackLedgerEntry {
+                timestamp: "2026-12-31 01:00:00".to_string(),
+                job_id: "p1".to_string(),
+                task_type: "pattern_edit".to_string(),
+                verdict: FeedbackVerdict::Rejected,
+                reason: Some("broke caller".to_string()),
+                commit_sha: None,
+            }),
+            LedgerEntry::Feedback(FeedbackLedgerEntry {
+                timestamp: "2026-12-31 01:01:00".to_string(),
+                job_id: "p2".to_string(),
+                task_type: "pattern_edit".to_string(),
+                verdict: FeedbackVerdict::FixedLater,
+                reason: Some("reverted".to_string()),
+                commit_sha: None,
+            }),
+            LedgerEntry::Feedback(FeedbackLedgerEntry {
+                timestamp: "2026-12-31 01:02:00".to_string(),
+                job_id: "p3".to_string(),
+                task_type: "pattern_edit".to_string(),
+                verdict: FeedbackVerdict::Rejected,
+                reason: Some("bad edge case".to_string()),
+                commit_sha: None,
+            }),
+        ];
+        let f_res = check_history_eligibility("pattern_edit", &flipped, &cfg, false);
+        assert_refused_one_line(&f_res, "3/4 recent runs");
+
+        // Windowing recovers when recent runs succeed.
+        for i in 5..=14 {
+            flipped.push(mk_run(&format!("p{i}"), "pattern_edit", "PASSED"));
+        }
+        assert!(check_history_eligibility("pattern_edit", &flipped, &cfg, false).is_eligible());
     }
 }

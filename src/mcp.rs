@@ -206,6 +206,11 @@ fn tool_definitions() -> Value {
                         "minimum": 0,
                         "description": "Optional seconds to wait for completion (clamped below MCP client timeout). On timeout, returns job_id without cancelling or duplicating the job."
                     },
+                    "override_history": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Allow delegating a task_type even if recent history exceeds the failure threshold."
+                    },
                     "on_complete": { "type": "string" },
                     "sentinel": { "type": "string" },
                     "webhook": { "type": "string" },
@@ -631,6 +636,7 @@ fn call_tool(
                     branch: opt_str(args, "branch"),
                     detach: opt_bool(args, "detach").unwrap_or(true),
                     wait_secs: args.get("wait_secs").and_then(Value::as_u64),
+                    override_history: opt_bool(args, "override_history").unwrap_or(false),
                     on_complete: opt_str(args, "on_complete"),
                     sentinel: opt_str(args, "sentinel"),
                     webhook: opt_str(args, "webhook"),
