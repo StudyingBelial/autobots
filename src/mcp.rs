@@ -1,5 +1,6 @@
 use crate::agents;
 use crate::config::{load_config, parse_stop_conditions, resolve_config_path, DependencyMode};
+use crate::delegate;
 use crate::eval;
 use crate::git::strip_win_prefix;
 use crate::history;
@@ -179,6 +180,54 @@ fn tool_definitions() -> Value {
                     "include_markdown": { "type": "boolean", "default": false }
                 },
                 "required": ["target"]
+            }
+        },
+        {
+            "name": "delegate",
+            "description": "Validate a strict TaskCard and delegate a bounded task (detached by default). Returns a job_id or a structured refusal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "card": {
+                        "type": "object",
+                        "description": "Strict TaskCard object (task_type, goal, symbols, decisions, write_bounds, accept, allow)."
+                    },
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Absolute path to the clean git repository root."
+                    },
+                    "name": { "type": "string" },
+                    "agent": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "detach": { "type": "boolean", "default": true },
+                    "on_complete": { "type": "string" },
+                    "sentinel": { "type": "string" },
+                    "webhook": { "type": "string" },
+                    "notify": { "type": "boolean" }
+                },
+                "required": ["card", "project_dir"]
+            }
+        },
+        {
+            "name": "result",
+            "description": "Return the compact machine-only receipt for a finished delegated job, or live state if still running (do not poll in a loop).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Delegated job_id returned by delegate." }
+                },
+                "required": ["job_id"]
+            }
+        },
+        {
+            "name": "apply",
+            "description": "Safely merge a PASSED delegated job branch into its base branch without switching HEAD. Refuses dirty trees, UNSECURE results, and conflicting moved bases; returns the branch name if unsafe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Delegated job_id returned by delegate." }
+                },
+                "required": ["job_id"]
             }
         },
         {
@@ -539,6 +588,39 @@ fn call_tool(
             };
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
+        "delegate" => {
+            let card_val = args
+                .get("card")
+                .ok_or_else(|| "Missing required argument 'card'.".to_string())?;
+            let project_dir = opt_str(args, "project_dir")
+                .ok_or_else(|| "Missing required argument 'project_dir'.".to_string())?;
+            delegate::delegate_card(
+                &cfg,
+                &delegate::DelegateRequest {
+                    config_override,
+                    card_value: card_val,
+                    project_dir,
+                    name: opt_str(args, "name"),
+                    agent: opt_str(args, "agent"),
+                    branch: opt_str(args, "branch"),
+                    detach: opt_bool(args, "detach").unwrap_or(true),
+                    on_complete: opt_str(args, "on_complete"),
+                    sentinel: opt_str(args, "sentinel"),
+                    webhook: opt_str(args, "webhook"),
+                    notify: opt_bool(args, "notify"),
+                },
+            )
+        }
+        "result" => {
+            let job_id = opt_str(args, "job_id")
+                .ok_or_else(|| "Missing required argument 'job_id'.".to_string())?;
+            delegate::delegation_result(&cfg, job_id)
+        }
+        "apply" => {
+            let job_id = opt_str(args, "job_id")
+                .ok_or_else(|| "Missing required argument 'job_id'.".to_string())?;
+            delegate::apply_delegation(&cfg, job_id)
+        }
         other => Err(format!("Unknown MCP tool '{other}'.")),
     }
 }
@@ -695,6 +777,9 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "automationjob_init_job"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_eval"));
         assert!(list.iter().any(|t| t["name"] == "automationjob_compare"));
+        assert!(list.iter().any(|t| t["name"] == "delegate"));
+        assert!(list.iter().any(|t| t["name"] == "result"));
+        assert!(list.iter().any(|t| t["name"] == "apply"));
 
         let unknown = handle_jsonrpc_message(
             None,

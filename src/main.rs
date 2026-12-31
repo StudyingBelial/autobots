@@ -2,6 +2,7 @@ mod agents;
 mod audit;
 mod config;
 mod context;
+mod delegate;
 mod deps;
 mod eval;
 mod gate;

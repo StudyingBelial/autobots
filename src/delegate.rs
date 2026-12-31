@@ -1,0 +1,721 @@
+use crate::agents;
+use crate::config::{Config, DependencyMode};
+use crate::deps;
+use crate::git;
+use crate::handoff::{self, DelegationOutcome, ReceiptInput};
+use crate::history::RunSummary;
+use crate::orchestrate::{self, InlineJobSpec, InlineTaskSpec};
+use crate::policy;
+use crate::runner;
+use crate::task_card::{self, TaskCard};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn format_card_instructions(card: &TaskCard) -> String {
+    let mut lines = vec![
+        format!("# Task ({})", card.task_type),
+        String::new(),
+        format!("Goal: {}", card.goal),
+        format!("Write bounds: {}", card.write_bounds.join(", ")),
+        format!("Acceptance command: `{}`", card.accept.cmd),
+    ];
+    if !card.symbols.is_empty() {
+        lines.push(format!("Symbols: {}", card.symbols.join(", ")));
+    }
+    if !card.decisions.is_empty() {
+        lines.push(String::new());
+        lines.push("Decisions:".to_string());
+        for d in &card.decisions {
+            lines.push(format!("- {d}"));
+        }
+    }
+    let test_files = crate::gate::effective_test_files(&card.accept);
+    if !test_files.is_empty() {
+        lines.push(format!(
+            "Protected acceptance tests (do not modify): {}",
+            test_files.join(", ")
+        ));
+    }
+    if !card.accept.cases.is_empty() {
+        lines.push(format!("Required test cases: {}", card.accept.cases.join(", ")));
+    }
+    lines.push(format!(
+        "Allow: new_files={}, new_dependency={}, public_api_change={}",
+        card.allow.new_files, card.allow.new_dependency, card.allow.public_api_change
+    ));
+    lines.push(String::new());
+    lines.push(
+        "End your final message with exactly one of: STATUS: PASS, STATUS: FAIL, or STATUS: BLOCKED."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn resolve_delegate_agent(cfg: &Config, requested: Option<&str>) -> Option<String> {
+    if let Some(a) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(a.to_string());
+    }
+    let list = agents::list_agents_multi(Path::new(&cfg.agents_dir), &cfg.extra_agents_dirs);
+    if let Some(cinis) = list.iter().find(|a| a.name.eq_ignore_ascii_case("cinis")) {
+        return Some(cinis.name.clone());
+    }
+    list.first().map(|a| a.name.clone())
+}
+
+fn refused_json(reason: impl Into<String>) -> Value {
+    let cleaned = reason.into().replace(['\r', '\n'], " ").trim().to_string();
+    json!({
+        "accepted": false,
+        "status": "refused",
+        "reason": cleaned,
+    })
+}
+
+fn resolve_git_exe() -> PathBuf {
+    deps::ensure_dependencies_ex(false, true)
+        .map(|tc| tc.git)
+        .unwrap_or_else(|_| PathBuf::from("git"))
+}
+
+pub struct DelegateRequest<'a> {
+    pub config_override: Option<&'a Path>,
+    pub card_value: &'a Value,
+    pub project_dir: &'a str,
+    pub name: Option<&'a str>,
+    pub agent: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub detach: bool,
+    pub on_complete: Option<&'a str>,
+    pub sentinel: Option<&'a str>,
+    pub webhook: Option<&'a str>,
+    pub notify: Option<bool>,
+}
+
+/// Validate a TaskCard, check eligibility and repo cleanliness, materialize a single-task job,
+/// and launch it (detached by default). Returns either a refusal payload or `{ accepted, job_id, ... }`.
+pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, String> {
+    let raw_card = serde_json::to_string(req.card_value)
+        .map_err(|e| format!("Failed to serialize task card: {e}"))?;
+    let card = match task_card::parse_task_card(&raw_card) {
+        Ok(c) => c,
+        Err(e) => return Ok(refused_json(e)),
+    };
+
+    if let policy::Eligibility::Refused(reason) =
+        policy::check_eligibility(&card, &policy::PolicyConfig::default())
+    {
+        return Ok(refused_json(reason));
+    }
+
+    let test_files = crate::gate::effective_test_files(&card.accept);
+    if let Err(reason) = crate::gate::check_test_write_overlap(&card.write_bounds, &test_files) {
+        return Ok(refused_json(reason));
+    }
+
+    let project_trimmed = req.project_dir.trim();
+    if project_trimmed.is_empty() || !Path::new(project_trimmed).is_dir() {
+        return Ok(refused_json(format!(
+            "refused: project_dir does not exist: {project_trimmed}"
+        )));
+    }
+
+    let git_exe = resolve_git_exe();
+    let current_branch = match git::verify_clean_repo(&git_exe, Path::new(project_trimmed)) {
+        Ok(b) => b,
+        Err(e) => return Ok(refused_json(format!("refused: {e}"))),
+    };
+
+    let Some(agent_name) = resolve_delegate_agent(cfg, req.agent) else {
+        return Ok(refused_json(
+            "refused: no agent available (pass 'agent' or configure agents_dir)",
+        ));
+    };
+
+    let base_branch = req
+        .branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(current_branch);
+
+    let spec = InlineJobSpec {
+        name: req.name.map(str::to_string),
+        project_dir: project_trimmed.to_string(),
+        agent: Some(agent_name.clone()),
+        base_branch: Some(base_branch),
+        handoff_dir: None,
+        setup_cmd: None,
+        test_cmd: None,
+        task_timeout_secs: None,
+        max_retries: Some(1),
+        stop_on: Some(vec!["unsecure".to_string()]),
+        continue_session: Some(false),
+        dependency_mode: Some(DependencyMode::Separate),
+        tasks: vec![InlineTaskSpec {
+            name: "task".to_string(),
+            instructions: Some(format_card_instructions(&card)),
+            instructions_file: None,
+            write_bounds: card.write_bounds.clone(),
+            depends_on: None,
+            agent: Some(agent_name),
+            provider: None,
+            model: None,
+            test_cmd: Some(card.accept.cmd.clone()),
+            task_timeout_secs: None,
+            max_retries: Some(1),
+            stop_on: Some(vec!["unsecure".to_string()]),
+            task_card: Some(card),
+        }],
+    };
+
+    let init = orchestrate::materialize_spec(cfg, &spec, req.name, None, false, true)?;
+    let opts = runner::RunOptions {
+        config_override: req.config_override,
+        agent_override: req.agent,
+        job_override: Some(&init.job_dir),
+        branch_override: req.branch,
+        handoff_override: None,
+        max_retries_override: Some(1),
+        stop_on_override: Some(&["unsecure".to_string()]),
+        no_continue_session: true,
+        no_model_start: false,
+        shutdown_override: Some(false),
+        non_interactive: true,
+        json_output: true,
+        on_complete_override: req.on_complete,
+        sentinel_override: req.sentinel,
+        webhook_override: req.webhook,
+        notify_override: req.notify,
+        preallocated_run: None,
+    };
+
+    if req.detach {
+        let state = runner::detach_run(&opts)?;
+        Ok(json!({
+            "accepted": true,
+            "job_id": state.job_id,
+            "status": state.state,
+            "status_path": state.status_path,
+            "log_dir": state.log_dir,
+        }))
+    } else {
+        let summary = runner::run_job(&opts)?;
+        let res = delegation_result(cfg, &summary.job_id)?;
+        Ok(json!({
+            "accepted": true,
+            "job_id": summary.job_id,
+            "status": summary.overall_status,
+            "result": res,
+        }))
+    }
+}
+
+fn read_run_summary(log_dir: &Path) -> Result<RunSummary, String> {
+    let summary_path = log_dir.join("summary.json");
+    let raw = fs::read_to_string(&summary_path)
+        .map_err(|e| format!("Failed to read summary.json at {}: {e}", summary_path.display()))?;
+    serde_json::from_str::<RunSummary>(&raw)
+        .map_err(|e| format!("Invalid summary.json at {}: {e}", summary_path.display()))
+}
+
+/// Return the compact machine-only receipt for a finished delegated job, or live state if running.
+pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
+    let state = orchestrate::resolve_job_state(Path::new(&cfg.logs_dir), job_id, None)?;
+    if state.state != "finished" {
+        return Ok(json!({
+            "job_id": state.job_id,
+            "state": state.state,
+            "stale": state.stale,
+            "status_path": state.status_path,
+            "error": state.error,
+        }));
+    }
+
+    let compact = orchestrate::read_compact_handoff(&state)?;
+    let task = compact
+        .tasks
+        .iter()
+        .find(|t| t.outcome.is_some())
+        .or_else(|| compact.tasks.first());
+
+    let (outcome, receipt, branch) = match task {
+        Some(t) => {
+            let outcome_str = t.outcome.clone().unwrap_or_else(|| {
+                if t.passed {
+                    "PASSED".to_string()
+                } else {
+                    "RETURNED".to_string()
+                }
+            });
+            let receipt_str = t.receipt.clone().unwrap_or_else(|| {
+                let outcome_enum = match outcome_str.as_str() {
+                    "PASSED" => DelegationOutcome::Passed,
+                    "NEEDS_DECISION" => DelegationOutcome::NeedsDecision,
+                    _ => DelegationOutcome::Returned,
+                };
+                let reasons: Vec<String> = t
+                    .stopped_reason
+                    .clone()
+                    .into_iter()
+                    .collect();
+                handoff::format_receipt(&ReceiptInput {
+                    outcome: outcome_enum,
+                    file_count: compact.changed_files.len(),
+                    tests_passed: None,
+                    tests_total: None,
+                    public_api_note: "public API unverified",
+                    review_level: "full",
+                    reasons: &reasons,
+                    unverified_checks: &[],
+                    branch: (outcome_enum == DelegationOutcome::Passed).then_some(t.branch.as_str()),
+                })
+            });
+            (outcome_str, receipt_str, t.branch.clone())
+        }
+        None => (
+            "RETURNED".to_string(),
+            handoff::format_receipt(&ReceiptInput {
+                outcome: DelegationOutcome::Returned,
+                file_count: 0,
+                tests_passed: None,
+                tests_total: None,
+                public_api_note: "public API unverified",
+                review_level: "full",
+                reasons: &["no task recorded in handoff".to_string()],
+                unverified_checks: &[],
+                branch: None,
+            }),
+            String::new(),
+        ),
+    };
+
+    Ok(json!({
+        "job_id": compact.job_id,
+        "state": "finished",
+        "overall_status": compact.overall_status,
+        "outcome": outcome,
+        "receipt": receipt,
+        "branch": branch,
+    }))
+}
+
+/// Safely merge a PASSED delegated job's task branch into its base branch.
+/// Never switches HEAD, refuses dirty trees, UNSECURE results, and conflicting moved bases.
+/// Always returns the task branch name if it cannot merge safely.
+pub fn apply_delegation(cfg: &Config, job_id: &str) -> Result<Value, String> {
+    let state = orchestrate::resolve_job_state(Path::new(&cfg.logs_dir), job_id, None)?;
+    if state.state != "finished" {
+        return Ok(json!({
+            "applied": false,
+            "job_id": state.job_id,
+            "branch": Value::Null,
+            "reason": format!("job is not finished (state: {})", state.state),
+        }));
+    }
+
+    let compact = orchestrate::read_compact_handoff(&state)?;
+    let summary = read_run_summary(Path::new(&state.log_dir))?;
+    let task = compact
+        .tasks
+        .iter()
+        .find(|t| t.outcome.is_some())
+        .or_else(|| compact.tasks.first())
+        .ok_or_else(|| format!("No tasks found in handoff for '{}'.", compact.job_id))?;
+
+    let branch = task.branch.clone();
+    if !compact.security.eq_ignore_ascii_case("SECURE")
+        || !task.security.eq_ignore_ascii_case("SECURE")
+    {
+        return Ok(json!({
+            "applied": false,
+            "job_id": compact.job_id,
+            "branch": branch,
+            "reason": "refused: task is UNSECURE and cannot be merged",
+        }));
+    }
+
+    let outcome = task.outcome.as_deref().unwrap_or("");
+    if outcome != "PASSED" || !task.passed {
+        return Ok(json!({
+            "applied": false,
+            "job_id": compact.job_id,
+            "branch": branch,
+            "reason": format!("refused: task outcome is '{}', not PASSED", if outcome.is_empty() { "UNKNOWN" } else { outcome }),
+        }));
+    }
+
+    if branch.trim().is_empty() {
+        return Ok(json!({
+            "applied": false,
+            "job_id": compact.job_id,
+            "branch": branch,
+            "reason": "refused: missing task branch name",
+        }));
+    }
+
+    let git_exe = resolve_git_exe();
+    let (worktrees_root, _) = crate::config::effective_worktrees_root(
+        cfg,
+        &compact.job_name,
+        compact.run_number,
+        Path::new(&state.log_dir),
+    );
+    let merge_msg = format!("automationjob: apply {}", compact.job_id);
+    let out = git::apply_branch_safely(
+        &git_exe,
+        Path::new(&summary.project_dir),
+        &worktrees_root,
+        &summary.base_branch,
+        &branch,
+        &merge_msg,
+    );
+
+    Ok(json!({
+        "applied": out.applied,
+        "job_id": compact.job_id,
+        "branch": out.branch,
+        "target_branch": out.target_branch,
+        "reason": out.reason,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::{TaskSummary, EXIT_PASS};
+    use crate::telemetry::Telemetry;
+    use std::process::Command;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "automationjob_delegate_test_{label}_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn init_sample_repo(repo: &Path) -> PathBuf {
+        let git_exe = resolve_git_exe();
+        let run = |args: &[&str]| {
+            let out = Command::new(&git_exe).current_dir(repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        fs::write(repo.join("lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "initial"]);
+        git_exe
+    }
+
+    fn test_cfg(base: &Path) -> Config {
+        let mut cfg: Config = serde_json::from_value(json!({})).unwrap();
+        cfg.base_dir = base.to_string_lossy().to_string();
+        cfg.jobs_dir = base.join("jobs").to_string_lossy().to_string();
+        cfg.logs_dir = base.join("logs").to_string_lossy().to_string();
+        cfg.agents_dir = base.join("agents").to_string_lossy().to_string();
+        let cinis_dir = base.join("agents").join("cinis");
+        fs::create_dir_all(&cinis_dir).unwrap();
+        fs::write(cinis_dir.join("AGENTS.md"), "test agent\n").unwrap();
+        cfg
+    }
+
+    #[test]
+    fn delegate_refuses_invalid_ineligible_and_dirty_repo() {
+        let dir = make_temp_dir("refusals");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let _git = init_sample_repo(&repo);
+        let cfg = test_cfg(&dir);
+
+        // Unknown field in card -> refused.
+        let bad_card = json!({
+            "task_type": "lint_fix",
+            "goal": "Fix lint",
+            "write_bounds": ["lib.rs"],
+            "accept": { "cmd": "echo ok" },
+            "bogus": true
+        });
+        let r1 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &bad_card,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r1["accepted"], false);
+        assert_eq!(r1["status"], "refused");
+
+        // Disallowed task type -> refused.
+        let bad_type = json!({
+            "task_type": "architecture_rewrite",
+            "goal": "Rewrite everything",
+            "write_bounds": ["lib.rs"],
+            "accept": { "cmd": "echo ok" }
+        });
+        let r2 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &bad_type,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r2["accepted"], false);
+        assert!(r2["reason"].as_str().unwrap().contains("architecture_rewrite"));
+
+        // Dirty repo -> refused.
+        fs::write(repo.join("dirty.txt"), "x").unwrap();
+        let good_card = json!({
+            "task_type": "lint_fix",
+            "goal": "Clear warnings",
+            "write_bounds": ["lib.rs"],
+            "accept": { "cmd": "echo ok" }
+        });
+        let r3 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &good_card,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r3["accepted"], false);
+        assert!(r3["reason"].as_str().unwrap().contains("uncommitted"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn result_and_apply_complete_passed_job_and_refuse_returned() {
+        let dir = make_temp_dir("result_apply");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_sample_repo(&repo);
+        let cfg = test_cfg(&dir);
+
+        // Create a committed task branch representing a PASSED delegated run.
+        let wts = dir.join("wts");
+        let (task_branch, task_wt) =
+            git::create_task_worktree(&git_exe, &repo, &wts, "job/sample", "main", "task", 1)
+                .unwrap();
+        fs::write(
+            task_wt.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn zero() -> i32 { 0 }\n",
+        )
+        .unwrap();
+        assert!(git::commit_worktree_changes(&git_exe, &task_wt, "delegated edit").unwrap());
+
+        let log_dir = PathBuf::from(&cfg.logs_dir).join("2026/01/01/sample/1");
+        fs::create_dir_all(&log_dir).unwrap();
+        let job_id = "sample__run-1".to_string();
+        let receipt = format!("PASSED | 1 file | tests 2/2 | no public API change | review: full\nbranch: {task_branch}");
+
+        let summary = RunSummary {
+            job_id: job_id.clone(),
+            job_name: "sample".to_string(),
+            job_dir: String::new(),
+            run_number: 1,
+            timestamp: "2026-01-01 12:00:00".to_string(),
+            agent_name: "cinis".to_string(),
+            model_name: "local-qwen".to_string(),
+            prompt_version: "v1".to_string(),
+            project_dir: repo.to_string_lossy().to_string(),
+            base_branch: "main".to_string(),
+            job_branch: "job/sample".to_string(),
+            dependency_mode: "separate".to_string(),
+            handoff_dir: String::new(),
+            resumed_from_run: None,
+            resumed_from_log_dir: None,
+            total_retries: 0,
+            duration_ms: 100,
+            telemetry: Telemetry::default(),
+            overall_status: "PASS".to_string(),
+            exit_code: EXIT_PASS,
+            security: "SECURE".to_string(),
+            task_failures: 0,
+            test_failures: 0,
+            merge_failures: 0,
+            setup_failed: false,
+            root_sandbox_dir: String::new(),
+            log_dir: log_dir.to_string_lossy().to_string(),
+            handoff_path: String::new(),
+            compact_handoff_path: log_dir.join("handoff.compact.json").to_string_lossy().to_string(),
+            tasks: vec![TaskSummary {
+                name: "task".to_string(),
+                agent_name: "cinis".to_string(),
+                model_name: "local-qwen".to_string(),
+                prompt_version: "v1".to_string(),
+                process: "exit 0 (1s)".to_string(),
+                process_ok: true,
+                worker_status: "PASS".to_string(),
+                security: "SECURE".to_string(),
+                test_result: "exit 0 (1s)".to_string(),
+                branch: task_branch.clone(),
+                base_ref: "main".to_string(),
+                attempts: 1,
+                retried: false,
+                duration_ms: 100,
+                telemetry: Telemetry::default(),
+                attempt_history: Vec::new(),
+                stopped_reason: None,
+                merge_failed: false,
+                merge_note: None,
+                skipped: false,
+                reused: false,
+                reused_from_run: None,
+            }],
+        };
+        let compact = json!({
+            "schema_version": "1",
+            "job_id": job_id,
+            "job_name": "sample",
+            "run_number": 1,
+            "timestamp": "2026-01-01 12:00:00",
+            "overall_status": "PASS",
+            "exit_code": 0,
+            "security": "SECURE",
+            "base_branch": "main",
+            "job_branch": "job/sample",
+            "total_retries": 0,
+            "setup_failed": false,
+            "counts": { "total": 1, "passed": 1, "failed": 0, "skipped": 0, "reused": 0, "unsecure": 0, "merge_failed": 0 },
+            "changed_files": ["lib.rs"],
+            "diff_stats": [],
+            "failing_tests": [],
+            "tasks": [{
+                "name": "task",
+                "agent": "cinis",
+                "passed": true,
+                "process": "exit 0 (1s)",
+                "worker_status": "PASS",
+                "security": "SECURE",
+                "test_result": "exit 0 (1s)",
+                "branch": task_branch,
+                "attempts": 1,
+                "reused": false,
+                "skipped": false,
+                "merge_failed": false,
+                "outcome": "PASSED",
+                "receipt": receipt,
+            }],
+            "next_step_hints": [],
+            "handoff_path": "",
+            "compact_handoff_path": log_dir.join("handoff.compact.json").to_string_lossy(),
+            "summary_path": log_dir.join("summary.json").to_string_lossy(),
+            "log_dir": log_dir.to_string_lossy(),
+        });
+        fs::write(log_dir.join("summary.json"), serde_json::to_string_pretty(&summary).unwrap()).unwrap();
+        fs::write(log_dir.join("handoff.compact.json"), serde_json::to_string_pretty(&compact).unwrap()).unwrap();
+        let mut st = orchestrate::JobState::new("sample", &dir, 1, &log_dir, 1);
+        st.state = "finished".to_string();
+        st.overall_status = Some("PASS".to_string());
+        st.exit_code = Some(0);
+        st.compact_handoff_path = Some(log_dir.join("handoff.compact.json").to_string_lossy().to_string());
+        orchestrate::write_job_state(&log_dir, &st).unwrap();
+
+        let res = delegation_result(&cfg, &job_id).unwrap();
+        assert_eq!(res["outcome"], "PASSED");
+        assert_eq!(res["receipt"], receipt);
+        assert_eq!(res["branch"], task_branch);
+
+        let applied = apply_delegation(&cfg, &job_id).unwrap();
+        assert_eq!(applied["applied"], true, "apply failed: {applied}");
+        assert_eq!(applied["branch"], task_branch);
+        assert!(fs::read_to_string(repo.join("lib.rs")).unwrap().contains("fn zero"));
+
+        // Verify a RETURNED job is refused and returns its branch name.
+        let ret_compact = json!({
+            "schema_version": "1",
+            "job_id": "sample__run-2",
+            "job_name": "sample",
+            "run_number": 2,
+            "timestamp": "2026-01-01 12:05:00",
+            "overall_status": "FAIL",
+            "exit_code": 2,
+            "security": "SECURE",
+            "base_branch": "main",
+            "job_branch": "job/sample-2",
+            "total_retries": 1,
+            "setup_failed": false,
+            "counts": { "total": 1, "passed": 0, "failed": 1, "skipped": 0, "reused": 0, "unsecure": 0, "merge_failed": 0 },
+            "changed_files": ["lib.rs"],
+            "diff_stats": [],
+            "failing_tests": [],
+            "tasks": [{
+                "name": "task",
+                "agent": "cinis",
+                "passed": false,
+                "process": "exit 0 (1s)",
+                "worker_status": "FAIL",
+                "security": "SECURE",
+                "test_result": "exit 1 (1s)",
+                "branch": "task/sample-2/task",
+                "attempts": 2,
+                "reused": false,
+                "skipped": false,
+                "merge_failed": false,
+                "outcome": "RETURNED",
+                "receipt": "RETURNED | 1 file | tests 0/1 | no public API change | review: full\nreason: acceptance failed",
+            }],
+            "next_step_hints": [],
+            "handoff_path": "",
+            "compact_handoff_path": "",
+            "summary_path": "",
+            "log_dir": "",
+        });
+        let ret_dir = PathBuf::from(&cfg.logs_dir).join("2026/01/01/sample/2");
+        fs::create_dir_all(&ret_dir).unwrap();
+        let mut ret_summary = summary.clone();
+        ret_summary.job_id = "sample__run-2".to_string();
+        ret_summary.run_number = 2;
+        ret_summary.overall_status = "FAIL".to_string();
+        ret_summary.log_dir = ret_dir.to_string_lossy().to_string();
+        fs::write(ret_dir.join("summary.json"), serde_json::to_string_pretty(&ret_summary).unwrap()).unwrap();
+        fs::write(ret_dir.join("handoff.compact.json"), serde_json::to_string_pretty(&ret_compact).unwrap()).unwrap();
+        let mut ret_st = orchestrate::JobState::new("sample", &dir, 2, &ret_dir, 1);
+        ret_st.state = "finished".to_string();
+        ret_st.overall_status = Some("FAIL".to_string());
+        ret_st.compact_handoff_path = Some(ret_dir.join("handoff.compact.json").to_string_lossy().to_string());
+        orchestrate::write_job_state(&ret_dir, &ret_st).unwrap();
+
+        let refused = apply_delegation(&cfg, "sample__run-2").unwrap();
+        assert_eq!(refused["applied"], false);
+        assert_eq!(refused["branch"], "task/sample-2/task");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

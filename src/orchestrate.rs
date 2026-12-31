@@ -109,6 +109,8 @@ pub struct InlineTaskSpec {
     pub max_retries: Option<u32>,
     #[serde(default)]
     pub stop_on: Option<Vec<String>>,
+    #[serde(default)]
+    pub task_card: Option<crate::task_card::TaskCard>,
 }
 
 fn default_bounds() -> Vec<String> {
@@ -190,6 +192,7 @@ pub fn parse_task_arg(raw: &str) -> Result<InlineTaskSpec, String> {
         task_timeout_secs: None,
         max_retries: None,
         stop_on: None,
+        task_card: None,
     })
 }
 
@@ -371,6 +374,13 @@ pub fn materialize_spec(
         }
         if let Some(ref so) = task.stop_on {
             obj.insert("stop_on".to_string(), json!(so));
+        }
+        if let Some(ref card) = task.task_card {
+            obj.insert(
+                "task_card".to_string(),
+                serde_json::to_value(card)
+                    .map_err(|e| format!("Failed to serialize task_card for '{tname}': {e}"))?,
+            );
         }
         manifest_tasks.push(Value::Object(obj));
         task_payloads.push((tname, instructions));
@@ -2117,6 +2127,7 @@ mod tests {
                     task_timeout_secs: None,
                     max_retries: None,
                     stop_on: None,
+                    task_card: None,
                 },
                 InlineTaskSpec {
                     name: "review".into(),
@@ -2131,6 +2142,7 @@ mod tests {
                     task_timeout_secs: None,
                     max_retries: None,
                     stop_on: None,
+                    task_card: None,
                 },
             ],
         };

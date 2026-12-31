@@ -346,6 +346,153 @@ pub fn merge_branch_into_job(
     outcome
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    pub applied: bool,
+    pub branch: String,
+    pub target_branch: String,
+    pub reason: String,
+}
+
+/// Safely merge a PASSED task branch into `target_branch` without switching HEAD.
+/// Refuses dirty working trees and moved bases that do not merge cleanly.
+/// Always returns `task_branch` in `branch`.
+pub fn apply_branch_safely(
+    git_exe: &Path,
+    project_dir: &Path,
+    worktrees_root: &Path,
+    target_branch: &str,
+    task_branch: &str,
+    merge_msg: &str,
+) -> ApplyOutcome {
+    let current_branch = match verify_clean_repo(git_exe, project_dir) {
+        Ok(b) => b,
+        Err(e) => {
+            return ApplyOutcome {
+                applied: false,
+                branch: task_branch.to_string(),
+                target_branch: target_branch.to_string(),
+                reason: e,
+            };
+        }
+    };
+
+    if !branch_exists(git_exe, project_dir, task_branch) {
+        return ApplyOutcome {
+            applied: false,
+            branch: task_branch.to_string(),
+            target_branch: target_branch.to_string(),
+            reason: format!("Task branch '{task_branch}' does not exist."),
+        };
+    }
+
+    if !branch_exists(git_exe, project_dir, target_branch) {
+        return ApplyOutcome {
+            applied: false,
+            branch: task_branch.to_string(),
+            target_branch: target_branch.to_string(),
+            reason: format!("Target branch '{target_branch}' does not exist."),
+        };
+    }
+
+    if is_ancestor(git_exe, project_dir, task_branch, target_branch) {
+        return ApplyOutcome {
+            applied: true,
+            branch: task_branch.to_string(),
+            target_branch: target_branch.to_string(),
+            reason: format!(
+                "No new commits on '{task_branch}'; already contained in '{target_branch}'."
+            ),
+        };
+    }
+
+    if current_branch == target_branch {
+        let merge_res = if has_git_identity(git_exe, project_dir) {
+            git_cmd(
+                git_exe,
+                project_dir,
+                &["merge", "--no-ff", "--no-edit", "-m", merge_msg, task_branch],
+            )
+        } else {
+            git_cmd(
+                git_exe,
+                project_dir,
+                &[
+                    "-c",
+                    "user.name=automationjob",
+                    "-c",
+                    "user.email=automationjob@local",
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    "-m",
+                    merge_msg,
+                    task_branch,
+                ],
+            )
+        };
+
+        return match merge_res {
+            Ok(o) if o.success => ApplyOutcome {
+                applied: true,
+                branch: task_branch.to_string(),
+                target_branch: target_branch.to_string(),
+                reason: format!("Merged '{task_branch}' into '{target_branch}'."),
+            },
+            Ok(o) => {
+                let conflicts = git_cmd(
+                    git_exe,
+                    project_dir,
+                    &["diff", "--name-only", "--diff-filter=U"],
+                )
+                .map(|c| c.stdout.lines().collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+                let _ = git_cmd(git_exe, project_dir, &["merge", "--abort"]);
+                let detail = if !conflicts.is_empty() {
+                    format!("conflicts in: {conflicts}")
+                } else if !o.stderr.is_empty() {
+                    o.stderr
+                } else {
+                    o.stdout
+                };
+                ApplyOutcome {
+                    applied: false,
+                    branch: task_branch.to_string(),
+                    target_branch: target_branch.to_string(),
+                    reason: format!(
+                        "Cannot merge '{task_branch}' cleanly into '{target_branch}': {detail}"
+                    ),
+                }
+            }
+            Err(e) => {
+                let _ = git_cmd(git_exe, project_dir, &["merge", "--abort"]);
+                ApplyOutcome {
+                    applied: false,
+                    branch: task_branch.to_string(),
+                    target_branch: target_branch.to_string(),
+                    reason: format!("Failed to invoke git merge for '{task_branch}': {e}"),
+                }
+            }
+        };
+    }
+
+    // Current HEAD is on a different branch: merge via temporary worktree without switching HEAD.
+    let outcome = merge_branch_into_job(
+        git_exe,
+        project_dir,
+        worktrees_root,
+        target_branch,
+        task_branch,
+        merge_msg,
+    );
+    ApplyOutcome {
+        applied: outcome.merged,
+        branch: task_branch.to_string(),
+        target_branch: target_branch.to_string(),
+        reason: outcome.note,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_task_dependency(
     git_exe: &Path,
@@ -767,5 +914,72 @@ mod tests {
         assert!(is_ignored_worktree_artifact(".codegraph/index.sqlite"));
         assert!(is_ignored_worktree_artifact("./.codegraph\\cache.json"));
         assert!(!is_ignored_worktree_artifact("src/codegraph.rs"));
+    }
+
+    #[test]
+    fn apply_branch_safely_merges_cleanly_and_refuses_dirty_or_conflicting_base() {
+        let dir = make_temp_dir("apply_safely");
+        let repo = dir.join("repo");
+        let wts = dir.join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        let git_exe = init_repo(&repo);
+
+        // 1. Clean apply when HEAD is on target_branch (main).
+        let (t1_branch, t1_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, "job/d1", "main", "t1", 1).unwrap();
+        fs::write(t1_wt.join("added.txt"), "hello\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &t1_wt, "add added.txt").unwrap());
+
+        let out = apply_branch_safely(&git_exe, &repo, &wts, "main", &t1_branch, "apply t1");
+        assert!(out.applied, "expected apply to succeed: {}", out.reason);
+        assert_eq!(out.branch, t1_branch);
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+        assert!(repo.join("added.txt").is_file());
+
+        // 2. Dirty working tree is refused and returns task branch.
+        let (t2_branch, t2_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, "job/d2", "main", "t2", 2).unwrap();
+        fs::write(t2_wt.join("second.txt"), "two\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &t2_wt, "add second.txt").unwrap());
+        fs::write(repo.join("dirty.txt"), "uncommitted\n").unwrap();
+
+        let dirty_out = apply_branch_safely(&git_exe, &repo, &wts, "main", &t2_branch, "apply t2");
+        assert!(!dirty_out.applied);
+        assert_eq!(dirty_out.branch, t2_branch);
+        assert!(dirty_out.reason.contains("uncommitted"));
+        fs::remove_file(repo.join("dirty.txt")).unwrap();
+
+        // 3. Moved base with non-conflicting change merges cleanly without switching HEAD.
+        let (t3_branch, t3_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, "job/d3", "main", "t3", 3).unwrap();
+        fs::write(t3_wt.join("t3.txt"), "from t3\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &t3_wt, "add t3.txt").unwrap());
+
+        fs::write(repo.join("other.txt"), "base moved\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &repo, "base moved cleanly").unwrap());
+        assert!(git_cmd(&git_exe, &repo, &["checkout", "-b", "feature-view"]).unwrap().success);
+
+        let moved_clean = apply_branch_safely(&git_exe, &repo, &wts, "main", &t3_branch, "apply t3");
+        assert!(moved_clean.applied, "expected moved clean merge to succeed: {}", moved_clean.reason);
+        assert_eq!(current_head_branch(&git_exe, &repo), "feature-view");
+
+        // 4. Moved base with conflicting change is refused, aborted cleanly, and returns task branch.
+        assert!(git_cmd(&git_exe, &repo, &["checkout", "main"]).unwrap().success);
+        let (t4_branch, t4_wt) =
+            create_task_worktree(&git_exe, &repo, &wts, "job/d4", "main", "t4", 4).unwrap();
+        fs::write(t4_wt.join("README.md"), "task 4 line\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &t4_wt, "task 4 edit").unwrap());
+
+        fs::write(repo.join("README.md"), "base conflict line\n").unwrap();
+        assert!(commit_worktree_changes(&git_exe, &repo, "base conflict edit").unwrap());
+
+        let conflict = apply_branch_safely(&git_exe, &repo, &wts, "main", &t4_branch, "apply t4");
+        assert!(!conflict.applied);
+        assert_eq!(conflict.branch, t4_branch);
+        assert!(conflict.reason.contains("README.md"), "unexpected reason: {}", conflict.reason);
+        assert_eq!(current_head_branch(&git_exe, &repo), "main");
+        assert!(verify_clean_repo(&git_exe, &repo).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
