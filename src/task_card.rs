@@ -37,6 +37,8 @@ pub struct AcceptSpec {
     pub test_files: Vec<String>,
     #[serde(default)]
     pub supplied_tests: Vec<SuppliedTest>,
+    #[serde(default)]
+    pub cases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +113,13 @@ pub fn normalize_task_card(card: &mut TaskCard) -> Result<(), String> {
         }
         st.path = p;
     }
+    card.accept.cases = card
+        .accept
+        .cases
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     Ok(())
 }
 
