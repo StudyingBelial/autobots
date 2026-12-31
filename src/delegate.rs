@@ -203,6 +203,28 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         Err(e) => return Ok(refused_json(cfg, req.card_value, format!("refused: {e}"))),
     };
 
+    if let Err(reason) = crate::gate::validate_card_paths(Path::new(project_trimmed), &card) {
+        return Ok(refused_json(cfg, req.card_value, reason));
+    }
+
+    if let Err(reason) = crate::gate::validate_accept_cmd(Path::new(project_trimmed), &card.accept.cmd) {
+        return Ok(refused_json(cfg, req.card_value, reason));
+    }
+
+    if !card.accept.supplied_tests.is_empty() {
+        let extra_secrets = crate::redact::extra_secrets_from_api_key(&cfg.model_api_key);
+        let timeout = std::time::Duration::from_secs(cfg.task_timeout_secs.max(30).min(120));
+        if let Err(reason) = crate::gate::check_supplied_tests_fail_first_sandboxed(
+            &git_exe,
+            Path::new(project_trimmed),
+            &card,
+            timeout,
+            &extra_secrets,
+        ) {
+            return Ok(refused_json(cfg, req.card_value, reason));
+        }
+    }
+
     let Some(agent_name) = resolve_delegate_agent(cfg, req.agent) else {
         return Ok(refused_json(
             cfg,
@@ -778,6 +800,97 @@ mod tests {
         .unwrap();
         assert_eq!(r3["accepted"], false);
         assert!(r3["reason"].as_str().unwrap().contains("uncommitted"));
+
+        // Clean up dirty file for early path/command/precheck tests.
+        let _ = fs::remove_file(repo.join("dirty.txt"));
+
+        // Missing write_bounds path -> refused with zero model calls.
+        let missing_path_card = json!({
+            "task_type": "lint_fix",
+            "goal": "Fix missing file",
+            "write_bounds": ["does_not_exist.rs"],
+            "accept": { "cmd": "echo ok" }
+        });
+        let r4 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &missing_path_card,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r4["accepted"], false);
+        assert!(r4["reason"].as_str().unwrap().contains("does not exist"));
+
+        // Bogus test command -> refused with zero model calls.
+        let bad_cmd_card = json!({
+            "task_type": "lint_fix",
+            "goal": "Fix lib",
+            "write_bounds": ["lib.rs"],
+            "accept": { "cmd": "nonexistent_runner_abc123" }
+        });
+        let r5 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &bad_cmd_card,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r5["accepted"], false);
+        assert!(r5["reason"].as_str().unwrap().contains("not found"));
+
+        // Already-passing supplied test -> refused early inside sandbox.
+        let passing_supplied = json!({
+            "task_type": "pattern_edit",
+            "goal": "Bug fix",
+            "write_bounds": ["lib.rs"],
+            "accept": {
+                "cmd": "exit 0",
+                "supplied_tests": [{ "path": "tests/repro.rs", "content": "ok\n" }]
+            }
+        });
+        let r6 = delegate_card(
+            &cfg,
+            &DelegateRequest {
+                config_override: None,
+                card_value: &passing_supplied,
+                project_dir: &repo.to_string_lossy(),
+                name: None,
+                agent: None,
+                branch: None,
+                detach: true,
+                on_complete: None,
+                sentinel: None,
+                webhook: None,
+                notify: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r6["accepted"], false);
+        assert!(r6["reason"].as_str().unwrap().contains("already passed"));
+        assert!(!repo.join("tests/repro.rs").exists());
+
+        // No jobs were materialized for any refused card.
+        assert!(crate::job::list_jobs(&dir.join("jobs")).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

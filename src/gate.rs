@@ -1,9 +1,339 @@
 use crate::git;
-use crate::sandbox::RunResult;
-use crate::task_card::{AcceptSpec, AllowSpec, SuppliedTest};
+use crate::sandbox::{self, RunResult};
+use crate::task_card::{AcceptSpec, AllowSpec, SuppliedTest, TaskCard};
 use std::collections::BTreeSet;
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// --- early task card validation (paths, command, sandboxed supplied-test fail-first) ---
+
+fn ensure_within_root(root_canon: &Path, candidate: &Path, label: &str, raw: &str) -> Result<(), String> {
+    if candidate.exists() {
+        let canon = candidate
+            .canonicalize()
+            .map_err(|e| format!("refused: failed to resolve {label} '{raw}': {e}"))?;
+        if !canon.starts_with(root_canon) {
+            return Err(format!(
+                "refused: {label} '{raw}' escapes repository root"
+            ));
+        }
+        return Ok(());
+    }
+    let mut anc = candidate;
+    while let Some(parent) = anc.parent() {
+        if parent.exists() {
+            let canon = parent
+                .canonicalize()
+                .map_err(|e| format!("refused: failed to resolve {label} '{raw}': {e}"))?;
+            if !canon.starts_with(root_canon) {
+                return Err(format!(
+                    "refused: {label} '{raw}' escapes repository root"
+                ));
+            }
+            return Ok(());
+        }
+        anc = parent;
+    }
+    Ok(())
+}
+
+/// Validate `write_bounds`, `accept.test_files`, and `accept.supplied_tests` paths against `project_dir`
+/// before any model starts or runs.
+pub fn validate_card_paths(project_dir: &Path, card: &TaskCard) -> Result<(), String> {
+    let root_canon = project_dir
+        .canonicalize()
+        .map_err(|e| format!("refused: failed to resolve project_dir: {e}"))?;
+
+    for bound in &card.write_bounds {
+        let rel = bound.replace('\\', "/");
+        let target = project_dir.join(&rel);
+        ensure_within_root(&root_canon, &target, "write_bounds", bound)?;
+        if !target.exists() && !card.allow.new_files {
+            return Err(format!(
+                "refused: write_bounds path '{bound}' does not exist (set allow.new_files=true to create new files)"
+            ));
+        }
+    }
+
+    for tf in &card.accept.test_files {
+        let rel = tf.replace('\\', "/");
+        let target = project_dir.join(&rel);
+        ensure_within_root(&root_canon, &target, "accept.test_files", tf)?;
+        if !target.exists() {
+            return Err(format!(
+                "refused: accept.test_files path '{tf}' does not exist"
+            ));
+        }
+    }
+
+    for st in &card.accept.supplied_tests {
+        let rel = st.path.replace('\\', "/");
+        let target = project_dir.join(&rel);
+        ensure_within_root(&root_canon, &target, "accept.supplied_tests", &st.path)?;
+    }
+
+    Ok(())
+}
+
+fn has_balanced_quotes(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if c == '`' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        }
+        i += 1;
+    }
+    !in_single && !in_double
+}
+
+fn first_command_token(cmd: &str) -> Option<String> {
+    let mut s = cmd.trim_start();
+    if let Some(rest) = s.strip_prefix('&') {
+        s = rest.trim_start();
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let first = s.chars().next()?;
+    if first == '"' || first == '\'' {
+        let end = s[1..].find(first)?;
+        Some(s[1..1 + end].to_string())
+    } else {
+        let tok = s
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+            .next()
+            .unwrap_or("");
+        (!tok.is_empty()).then(|| tok.to_string())
+    }
+}
+
+fn is_shell_builtin_or_cmdlet(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with('$') {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "echo"
+            | "cd"
+            | "dir"
+            | "ls"
+            | "cat"
+            | "type"
+            | "exit"
+            | "if"
+            | "for"
+            | "foreach"
+            | "while"
+            | "switch"
+            | "try"
+            | "throw"
+            | "return"
+            | "true"
+            | "false"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "write-output"
+            | "write-host"
+            | "write-error"
+            | "test-path"
+            | "get-childitem"
+            | "get-content"
+            | "select-string"
+            | "set-location"
+            | "push-location"
+            | "pop-location"
+            | "measure-object"
+            | "invoke-expression"
+            | "invoke-command"
+    ) {
+        return true;
+    }
+    // PowerShell Verb-Noun cmdlet pattern (e.g. Get-Item, Start-Process).
+    if let Some((verb, noun)) = lower.split_once('-') {
+        if !verb.is_empty()
+            && !noun.is_empty()
+            && verb.chars().all(|c| c.is_ascii_alphabetic())
+            && noun.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return matches!(
+                verb,
+                "get" | "set" | "test" | "new" | "remove" | "start" | "stop" | "invoke"
+                    | "select" | "where" | "foreach" | "write" | "read" | "out" | "measure"
+                    | "compare" | "assert" | "format" | "convertto" | "convertfrom"
+            );
+        }
+    }
+    false
+}
+
+fn executable_exists(project_dir: &Path, token: &str) -> bool {
+    if is_shell_builtin_or_cmdlet(token) {
+        return true;
+    }
+    let as_path = Path::new(token);
+    if token.contains('/') || token.contains('\\') || as_path.is_absolute() {
+        let candidate = if as_path.is_absolute() {
+            as_path.to_path_buf()
+        } else {
+            project_dir.join(as_path)
+        };
+        return candidate.is_file();
+    }
+    let exts: Vec<String> = env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string())
+        .split(';')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let has_ext = as_path.extension().is_some();
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            if has_ext && dir.join(token).is_file() {
+                return true;
+            }
+            for ext in &exts {
+                if dir.join(format!("{token}{ext}")).is_file() {
+                    return true;
+                }
+            }
+            if dir.join(token).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validate `accept.cmd` syntax and leading executable before any model starts.
+pub fn validate_accept_cmd(project_dir: &Path, cmd: &str) -> Result<(), String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("refused: missing accept.cmd (no machine check)".to_string());
+    }
+    if !has_balanced_quotes(trimmed) {
+        return Err("refused: accept.cmd has unbalanced quotes".to_string());
+    }
+    let Some(tok) = first_command_token(trimmed) else {
+        return Err("refused: accept.cmd has no executable command".to_string());
+    };
+    if !executable_exists(project_dir, &tok) {
+        return Err(format!("refused: accept.cmd executable '{tok}' not found"));
+    }
+    Ok(())
+}
+
+struct TempWorktreeGuard<'a> {
+    git_exe: &'a Path,
+    repo: &'a Path,
+    wt_dir: PathBuf,
+    temp_root: PathBuf,
+}
+
+impl Drop for TempWorktreeGuard<'_> {
+    fn drop(&mut self) {
+        let wt_str = self.wt_dir.to_string_lossy().to_string();
+        let _ = git::git_cmd(
+            self.git_exe,
+            self.repo,
+            &["worktree", "remove", "--force", &wt_str],
+        );
+        let _ = git::git_cmd(self.git_exe, self.repo, &["worktree", "prune"]);
+        let _ = fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+/// Stage supplied tests into a temporary detached worktree and verify `accept.cmd` fails first
+/// inside the sandbox before starting any model. Always cleans up the temp worktree.
+pub fn check_supplied_tests_fail_first_sandboxed(
+    git_exe: &Path,
+    project_dir: &Path,
+    card: &TaskCard,
+    timeout: Duration,
+    extra_secrets: &[String],
+) -> Result<(), String> {
+    if card.accept.supplied_tests.is_empty() {
+        return Ok(());
+    }
+    let stamp = chrono::Local::now().timestamp_nanos_opt().unwrap_or(0);
+    let temp_root = env::temp_dir().join(format!(
+        "autobots_precheck_{}_{}",
+        std::process::id(),
+        stamp
+    ));
+    let wt_dir = temp_root.join("wt");
+    let logs_dir = temp_root.join("logs");
+    let tmp_dir = temp_root.join("tmp");
+    fs::create_dir_all(&logs_dir)
+        .map_err(|e| format!("refused: failed to create precheck log dir: {e}"))?;
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("refused: failed to create precheck tmp dir: {e}"))?;
+
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    let add = git::git_cmd(
+        git_exe,
+        project_dir,
+        &["worktree", "add", "--detach", &wt_str, "HEAD"],
+    )?;
+    if !add.success {
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err(format!(
+            "refused: failed to create precheck worktree: {}",
+            add.stderr.trim()
+        ));
+    }
+    let _guard = TempWorktreeGuard {
+        git_exe,
+        repo: project_dir,
+        wt_dir: wt_dir.clone(),
+        temp_root: temp_root.clone(),
+    };
+
+    stage_supplied_tests(git_exe, &wt_dir, &card.accept.supplied_tests)
+        .map_err(|e| format!("refused: failed to stage supplied tests for precheck: {e}"))?;
+
+    let stdout_log = logs_dir.join("precheck_stdout.log");
+    let stderr_log = logs_dir.join("precheck_stderr.log");
+    let pre_res = sandbox::run_powershell_cmd(
+        &card.accept.cmd,
+        &wt_dir,
+        timeout,
+        &stdout_log,
+        &stderr_log,
+        false,
+        Some(&tmp_dir),
+        extra_secrets,
+    )
+    .map_err(|e| format!("refused: precheck command failed to execute: {e}"))?;
+
+    evaluate_pre_worker(&card.task_type, &card.accept, &pre_res)
+        .map_err(|e| format!("refused: {e}"))
+}
 
 // --- protected path classification ---
 
@@ -1402,5 +1732,106 @@ mod tests {
         let flagged = check_architecture(&allow, &[], link_diff, false);
         assert!(flagged.module_links.is_flagged());
         assert!(flagged.requires_frontier_review);
+    }
+
+    #[test]
+    fn validate_card_paths_and_accept_cmd_reject_bad_cards() {
+        let (dir, _git_exe) = make_temp_repo("validate-early");
+        let base_card = |bounds: Vec<&str>, test_files: Vec<&str>, cmd: &str, new_files: bool| TaskCard {
+            task_type: "pattern_edit".to_string(),
+            goal: "Update parser".to_string(),
+            symbols: vec![],
+            decisions: vec![],
+            write_bounds: bounds.into_iter().map(str::to_string).collect(),
+            accept: AcceptSpec {
+                cmd: cmd.to_string(),
+                test_files: test_files.into_iter().map(str::to_string).collect(),
+                supplied_tests: vec![],
+                cases: vec![],
+            },
+            allow: AllowSpec {
+                new_files,
+                ..AllowSpec::default()
+            },
+        };
+
+        // Missing write_bounds path rejected when new_files=false, allowed when true.
+        let missing_wb = base_card(vec!["src/missing.rs"], vec![], "echo ok", false);
+        assert!(validate_card_paths(&dir, &missing_wb)
+            .unwrap_err()
+            .contains("does not exist"));
+        let allow_new = base_card(vec!["src/missing.rs"], vec![], "echo ok", true);
+        assert!(validate_card_paths(&dir, &allow_new).is_ok());
+
+        // Missing accept.test_files rejected.
+        let missing_tf = base_card(vec!["src/parser.rs"], vec!["tests/nope.rs"], "echo ok", false);
+        assert!(validate_card_paths(&dir, &missing_tf)
+            .unwrap_err()
+            .contains("accept.test_files"));
+
+        // Valid paths pass.
+        let ok_card = base_card(vec!["src/parser.rs"], vec!["tests/parser_test.rs"], "echo ok", false);
+        assert!(validate_card_paths(&dir, &ok_card).is_ok());
+
+        // Unbalanced quotes and nonexistent executable rejected.
+        assert!(validate_accept_cmd(&dir, "echo \"unclosed")
+            .unwrap_err()
+            .contains("unbalanced quotes"));
+        assert!(validate_accept_cmd(&dir, "definitely_missing_test_runner_xyz --all")
+            .unwrap_err()
+            .contains("not found"));
+        assert!(validate_accept_cmd(&dir, "echo ok").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supplied_tests_fail_first_precheck_runs_in_sandbox_and_cleans_up() {
+        let (dir, git_exe) = make_temp_repo("precheck-wt");
+        let head_before = head_sha(&git_exe, &dir);
+
+        // Already-passing supplied test must be refused.
+        let passing_card = TaskCard {
+            task_type: "pattern_edit".to_string(),
+            goal: "Fix bug".to_string(),
+            symbols: vec![],
+            decisions: vec![],
+            write_bounds: vec!["src/parser.rs".to_string()],
+            accept: AcceptSpec {
+                cmd: "exit 0".to_string(),
+                test_files: vec![],
+                supplied_tests: vec![SuppliedTest {
+                    path: "tests/repro.rs".to_string(),
+                    content: "ok\n".to_string(),
+                }],
+                cases: vec![],
+            },
+            allow: AllowSpec::default(),
+        };
+        let err = check_supplied_tests_fail_first_sandboxed(
+            &git_exe,
+            &dir,
+            &passing_card,
+            Duration::from_secs(15),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("already passed"), "unexpected err: {err}");
+
+        // Failing supplied test passes the precheck.
+        let mut failing_card = passing_card;
+        failing_card.accept.cmd = "exit 1".to_string();
+        assert!(check_supplied_tests_fail_first_sandboxed(
+            &git_exe,
+            &dir,
+            &failing_card,
+            Duration::from_secs(15),
+            &[],
+        )
+        .is_ok());
+
+        // Repo HEAD is untouched and no leftover supplied test file exists.
+        assert_eq!(head_sha(&git_exe, &dir), head_before);
+        assert!(!dir.join("tests/repro.rs").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
