@@ -161,10 +161,48 @@ pub struct DelegateRequest<'a> {
     pub agent: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub detach: bool,
+    pub wait_secs: Option<u64>,
     pub on_complete: Option<&'a str>,
     pub sentinel: Option<&'a str>,
     pub webhook: Option<&'a str>,
     pub notify: Option<bool>,
+}
+
+/// Clamp requested wait timeout strictly below the MCP client's limit.
+pub fn clamp_wait_secs(requested: Option<u64>, max_wait_secs: u64) -> Option<u64> {
+    let req = requested?;
+    if req == 0 {
+        return None;
+    }
+    let cap = max_wait_secs.max(1);
+    Some(req.min(cap))
+}
+
+#[derive(Debug, Clone)]
+enum WaitOutcome {
+    Finished(orchestrate::JobState),
+    TimedOut(orchestrate::JobState),
+}
+
+fn wait_for_job_finish(
+    logs_root: &Path,
+    job_id: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Result<WaitOutcome, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let state = orchestrate::resolve_job_state(logs_root, job_id, None)?;
+        if state.state == "finished" {
+            return Ok(WaitOutcome::Finished(state));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(WaitOutcome::TimedOut(state));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(poll_interval.min(remaining));
+    }
 }
 
 /// Validate a TaskCard, check eligibility and repo cleanliness, materialize a single-task job,
@@ -295,6 +333,94 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
 
     if req.detach {
         let state = runner::detach_run(&opts)?;
+        if let Some(wait_secs) = clamp_wait_secs(req.wait_secs, cfg.delegate_max_wait_secs) {
+            let outcome = wait_for_job_finish(
+                Path::new(&cfg.logs_dir),
+                &state.job_id,
+                std::time::Duration::from_secs(wait_secs),
+                std::time::Duration::from_millis(200),
+            )?;
+            match outcome {
+                WaitOutcome::Finished(_fin) => {
+                    let res = delegation_result_ex(cfg, &state.job_id, false)?;
+                    let receipt_chars = res
+                        .get("receipt")
+                        .and_then(Value::as_str)
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    let outcome_str = res.get("outcome").and_then(Value::as_str);
+                    let summary_opt = read_run_summary(Path::new(&state.log_dir)).ok();
+                    let (worker_model, wt, wi, wo, est_cost) = match summary_opt.as_ref() {
+                        Some(s) => (
+                            s.model_name.as_str(),
+                            s.telemetry.total_tokens,
+                            s.telemetry.input_tokens,
+                            s.telemetry.output_tokens,
+                            s.telemetry.cost_usd.or_else(|| {
+                                cfg.estimate_model_cost_usd(
+                                    &s.model_name,
+                                    s.telemetry.input_tokens,
+                                    s.telemetry.output_tokens,
+                                )
+                            }),
+                        ),
+                        None => (cfg.model_name.as_str(), 0, 0, 0, None),
+                    };
+                    let resp = json!({
+                        "accepted": true,
+                        "timed_out": false,
+                        "job_id": state.job_id,
+                        "status": res.get("overall_status").cloned().unwrap_or(json!("finished")),
+                        "result": res,
+                    });
+                    log_frontier_event(
+                        cfg,
+                        crate::telemetry::FrontierMetricKind::Delegate,
+                        Some(&state.job_id),
+                        &task_type_for_log,
+                        worker_model,
+                        true,
+                        outcome_str,
+                        card_chars_est,
+                        &resp,
+                        receipt_chars,
+                        wt,
+                        wi,
+                        wo,
+                        est_cost,
+                    );
+                    return Ok(resp);
+                }
+                WaitOutcome::TimedOut(cur) => {
+                    let resp = json!({
+                        "accepted": true,
+                        "timed_out": true,
+                        "waited_secs": wait_secs,
+                        "job_id": cur.job_id,
+                        "status": cur.state,
+                        "status_path": cur.status_path,
+                        "log_dir": cur.log_dir,
+                    });
+                    log_frontier_event(
+                        cfg,
+                        crate::telemetry::FrontierMetricKind::Delegate,
+                        Some(&cur.job_id),
+                        &task_type_for_log,
+                        &cfg.model_name,
+                        true,
+                        Some("TIMEOUT_WAITING"),
+                        card_chars_est,
+                        &resp,
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                    );
+                    return Ok(resp);
+                }
+            }
+        }
         let resp = json!({
             "accepted": true,
             "job_id": state.job_id,
@@ -321,7 +447,7 @@ pub fn delegate_card(cfg: &Config, req: &DelegateRequest<'_>) -> Result<Value, S
         Ok(resp)
     } else {
         let summary = runner::run_job(&opts)?;
-        let res = delegation_result(cfg, &summary.job_id)?;
+        let res = delegation_result_ex(cfg, &summary.job_id, false)?;
         let receipt_chars = res
             .get("receipt")
             .and_then(Value::as_str)
@@ -371,6 +497,10 @@ fn read_run_summary(log_dir: &Path) -> Result<RunSummary, String> {
 
 /// Return the compact machine-only receipt for a finished delegated job, or live state if running.
 pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
+    delegation_result_ex(cfg, job_id, true)
+}
+
+fn delegation_result_ex(cfg: &Config, job_id: &str, record_metric: bool) -> Result<Value, String> {
     let state = orchestrate::resolve_job_state(Path::new(&cfg.logs_dir), job_id, None)?;
     if state.state != "finished" {
         let resp = json!({
@@ -380,22 +510,24 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
             "status_path": state.status_path,
             "error": state.error,
         });
-        log_frontier_event(
-            cfg,
-            crate::telemetry::FrontierMetricKind::Result,
-            Some(&state.job_id),
-            "",
-            &cfg.model_name,
-            false,
-            Some(state.state.as_str()),
-            0,
-            &resp,
-            0,
-            0,
-            0,
-            0,
-            None,
-        );
+        if record_metric {
+            log_frontier_event(
+                cfg,
+                crate::telemetry::FrontierMetricKind::Result,
+                Some(&state.job_id),
+                "",
+                &cfg.model_name,
+                false,
+                Some(state.state.as_str()),
+                0,
+                &resp,
+                0,
+                0,
+                0,
+                0,
+                None,
+            );
+        }
         return Ok(resp);
     }
 
@@ -572,22 +704,24 @@ pub fn delegation_result(cfg: &Config, job_id: &str) -> Result<Value, String> {
         .ok()
         .flatten()
         .unwrap_or_default();
-    log_frontier_event(
-        cfg,
-        crate::telemetry::FrontierMetricKind::Result,
-        Some(&compact.job_id),
-        &task_type,
-        worker_model,
-        outcome == "PASSED",
-        Some(outcome.as_str()),
-        0,
-        &resp,
-        receipt.chars().count(),
-        wt,
-        wi,
-        wo,
-        est_cost,
-    );
+    if record_metric {
+        log_frontier_event(
+            cfg,
+            crate::telemetry::FrontierMetricKind::Result,
+            Some(&compact.job_id),
+            &task_type,
+            worker_model,
+            outcome == "PASSED",
+            Some(outcome.as_str()),
+            0,
+            &resp,
+            receipt.chars().count(),
+            wt,
+            wi,
+            wo,
+            est_cost,
+        );
+    }
     Ok(resp)
 }
 
@@ -807,6 +941,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -834,6 +969,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -862,6 +998,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -892,6 +1029,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -919,6 +1057,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -949,6 +1088,7 @@ mod tests {
                 agent: None,
                 branch: None,
                 detach: true,
+                wait_secs: None,
                 on_complete: None,
                 sentinel: None,
                 webhook: None,
@@ -1162,6 +1302,56 @@ mod tests {
         let refused = apply_delegation(&cfg, "sample__run-2").unwrap();
         assert_eq!(refused["applied"], false);
         assert_eq!(refused["branch"], "task/sample-2/task");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_helpers_clamp_timeout_return_fast_result_and_preserve_job_on_timeout() {
+        assert_eq!(clamp_wait_secs(None, 50), None);
+        assert_eq!(clamp_wait_secs(Some(0), 50), None);
+        assert_eq!(clamp_wait_secs(Some(10), 50), Some(10));
+        assert_eq!(clamp_wait_secs(Some(300), 50), Some(50));
+
+        let dir = make_temp_dir("wait_helper");
+        let logs = dir.join("logs");
+        let log_dir = logs.join("2026/01/01/fast/1");
+        fs::create_dir_all(&log_dir).unwrap();
+
+        // Running job times out cleanly without deleting or modifying state.
+        let mut st = orchestrate::JobState::new("fast", &dir, 1, &log_dir, 1);
+        st.state = "running".to_string();
+        orchestrate::write_job_state(&log_dir, &st).unwrap();
+
+        let to = wait_for_job_finish(
+            &logs,
+            "fast__run-1",
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        assert!(matches!(to, WaitOutcome::TimedOut(s) if s.job_id == "fast__run-1" && s.state == "running"));
+        let still_there = orchestrate::resolve_job_state(&logs, "fast__run-1", None).unwrap();
+        assert_eq!(still_there.state, "running");
+
+        // Job that finishes in background during wait returns Finished in one call.
+        let log_dir_bg = log_dir.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut fin = orchestrate::JobState::new("fast", &log_dir_bg, 1, &log_dir_bg, 1);
+            fin.state = "finished".to_string();
+            fin.overall_status = Some("PASS".to_string());
+            orchestrate::write_job_state(&log_dir_bg, &fin).unwrap();
+        });
+        let done = wait_for_job_finish(
+            &logs,
+            "fast__run-1",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert!(matches!(done, WaitOutcome::Finished(s) if s.job_id == "fast__run-1"));
 
         let _ = fs::remove_dir_all(&dir);
     }

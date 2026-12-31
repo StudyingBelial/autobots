@@ -2144,6 +2144,7 @@ mod tests {
             improve: crate::config::ImproveConfig::default(),
             model_prices: std::collections::BTreeMap::new(),
             max_receipt_chars: 2000,
+            delegate_max_wait_secs: 50,
         };
         cfg.base_branch = "main".to_string();
 

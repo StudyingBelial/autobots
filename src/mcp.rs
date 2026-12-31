@@ -201,6 +201,11 @@ fn tool_definitions() -> Value {
                     "agent": { "type": "string" },
                     "branch": { "type": "string" },
                     "detach": { "type": "boolean", "default": true },
+                    "wait_secs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional seconds to wait for completion (clamped below MCP client timeout). On timeout, returns job_id without cancelling or duplicating the job."
+                    },
                     "on_complete": { "type": "string" },
                     "sentinel": { "type": "string" },
                     "webhook": { "type": "string" },
@@ -625,6 +630,7 @@ fn call_tool(
                     agent: opt_str(args, "agent"),
                     branch: opt_str(args, "branch"),
                     detach: opt_bool(args, "detach").unwrap_or(true),
+                    wait_secs: args.get("wait_secs").and_then(Value::as_u64),
                     on_complete: opt_str(args, "on_complete"),
                     sentinel: opt_str(args, "sentinel"),
                     webhook: opt_str(args, "webhook"),

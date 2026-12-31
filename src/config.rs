@@ -234,10 +234,16 @@ pub struct Config {
     pub model_prices: BTreeMap<String, ModelPrice>,
     #[serde(default = "default_max_receipt_chars")]
     pub max_receipt_chars: usize,
+    #[serde(default = "default_delegate_max_wait_secs")]
+    pub delegate_max_wait_secs: u64,
 }
 
 fn default_max_receipt_chars() -> usize {
     2000
+}
+
+fn default_delegate_max_wait_secs() -> u64 {
+    50
 }
 
 impl Config {
@@ -298,6 +304,7 @@ impl Default for Config {
             improve: ImproveConfig::default(),
             model_prices: BTreeMap::new(),
             max_receipt_chars: default_max_receipt_chars(),
+            delegate_max_wait_secs: default_delegate_max_wait_secs(),
         }
     }
 }
@@ -1061,6 +1068,7 @@ mod tests {
             improve: ImproveConfig::default(),
             model_prices: BTreeMap::new(),
             max_receipt_chars: default_max_receipt_chars(),
+            delegate_max_wait_secs: default_delegate_max_wait_secs(),
         }
     }
 

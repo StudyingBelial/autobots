@@ -228,6 +228,10 @@ pub fn run_setup(config_override: Option<&Path>, skip_install: bool) -> Result<(
             .as_ref()
             .map(|c| c.max_receipt_chars)
             .unwrap_or(2000),
+        delegate_max_wait_secs: existing
+            .as_ref()
+            .map(|c| c.delegate_max_wait_secs)
+            .unwrap_or(50),
         improve: existing.map(|c| c.improve).unwrap_or_default(),
     };
 
